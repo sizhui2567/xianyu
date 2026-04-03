@@ -1,0 +1,101 @@
+publish_entry_texts:
+  - 发布
+  - 发闲置
+  - 去发布
+  - 发布宝贝
+
+publish_success_texts:
+  - 发布成功
+  - 宝贝发布成功
+  - 出售中
+  - 已上架
+
+category_target_text: 其他闲置
+
+title_keywords:
+  - 标题
+  - title
+  - 宝贝标题
+  - 商品标题
+title_selectors:
+  - input[placeholder*='标题']
+  - textarea[placeholder*='标题']
+  - input[name*='title']
+  - textarea[name*='title']
+  - "[contenteditable='true'][placeholder*='标题']"
+  - "[contenteditable='true'][aria-label*='标题']"
+
+description_keywords:
+  - 文案
+  - 描述
+  - 详情
+  - 宝贝描述
+  - 商品描述
+  - description
+description_selectors:
+  - textarea[placeholder*='描述']
+  - textarea[placeholder*='详情']
+  - textarea[name*='desc']
+  - textarea[name*='description']
+  - "[contenteditable='true'][placeholder*='描述']"
+  - "[contenteditable='true'][aria-label*='描述']"
+  - "[contenteditable='true'][data-placeholder*='描述']"
+
+sale_price_keywords:
+  - 价格
+  - price
+  - 售价
+  - 卖价
+  - 现价
+sale_price_selectors:
+  - input[placeholder*='售价']
+  - input[placeholder*='价格']
+  - input[name*='price']
+  - input[name*='salePrice']
+  - input[data-name*='price']
+
+origin_price_keywords:
+  - 原价
+  - 划线价
+  - 参考价
+origin_price_selectors:
+  - input[placeholder*='原价']
+  - input[placeholder*='划线']
+  - input[name*='origin']
+  - input[name*='marketPrice']
+  - input[data-name*='origin']
+
+stock_keywords:
+  - 库存
+  - 数量
+  - 件数
+  - stock
+stock_selectors:
+  - input[placeholder*='库存']
+  - input[placeholder*='数量']
+  - input[name*='stock']
+  - input[name*='quantity']
+  - input[data-name*='stock']
+
+location_keywords:
+  - 发货地
+  - 所在地
+  - 地址
+  - location
+location_selectors:
+  - input[placeholder*='发货地']
+  - input[placeholder*='所在地']
+  - input[placeholder*='地址']
+  - input[name*='location']
+  - input[name*='address']
+  - input[data-name*='location']
+
+category_keywords:
+  - 分类
+  - 类目
+  - 商品分类
+
+publish_button_texts:
+  - 立即发布
+  - 发布
+  - 确认发布

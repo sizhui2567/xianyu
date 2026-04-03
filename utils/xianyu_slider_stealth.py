@@ -2290,10 +2290,37 @@ class XianyuSliderStealth:
             page_wait = random.uniform(0.08, 0.25)  # 优化：原0.05-0.4
             time.sleep(page_wait)
             
-            # 获取滑块按钮中心位置
-            button_box = slider_button.bounding_box()
+            # 获取滑块按钮中心位置（增加重试与句柄刷新，避免元素失效导致直接失败）
+            button_box = None
+            max_box_retries = 3
+            for box_attempt in range(1, max_box_retries + 1):
+                try:
+                    button_box = slider_button.bounding_box()
+                except Exception as box_err:
+                    logger.debug(f"【{self.pure_user_id}】获取滑块按钮位置异常(第{box_attempt}次): {box_err}")
+                    button_box = None
+
+                has_valid_box = (
+                    button_box
+                    and button_box.get("width", 0) > 0
+                    and button_box.get("height", 0) > 0
+                )
+                if has_valid_box:
+                    break
+
+                if box_attempt < max_box_retries:
+                    logger.warning(f"【{self.pure_user_id}】无法获取滑块按钮位置，尝试刷新句柄后重试({box_attempt}/{max_box_retries})")
+                    try:
+                        refreshed = self.find_slider_elements(fast_mode=True)
+                        if all(refreshed):
+                            _, slider_button, _ = refreshed
+                            logger.debug(f"【{self.pure_user_id}】已刷新滑块句柄用于重新获取位置")
+                    except Exception as refresh_err:
+                        logger.debug(f"【{self.pure_user_id}】刷新滑块句柄失败: {refresh_err}")
+                    time.sleep(0.08 * box_attempt)
+
             if not button_box:
-                logger.error(f"【{self.pure_user_id}】无法获取滑块按钮位置")
+                logger.error(f"【{self.pure_user_id}】无法获取滑块按钮位置（重试后仍失败）")
                 return False
             
             start_x = button_box["x"] + button_box["width"] / 2
@@ -3410,12 +3437,12 @@ class XianyuSliderStealth:
             page_content = self.page.content()
             failure_keywords = [
                 "验证失败",
-                "点击框体重试", 
-                "重试",
-                "失败",
+                "验证未通过",
+                "点击框体重试",
                 "请重试",
                 "验证码错误",
-                "滑动验证失败"
+                "滑动验证失败",
+                "重试验证"
             ]
             
             found_failure = False
@@ -3434,16 +3461,13 @@ class XianyuSliderStealth:
                 "text=验证失败，点击框体重试",
                 "text=验证失败",
                 "text=点击框体重试", 
-                "text=重试",
+                "text=请重试",
                 ".nc-lang-cnt",
                 "[class*='retry']",
                 "[class*='fail']",
                 "[class*='error']",
                 ".captcha-tips",
-                "#captcha-loading",
-                ".nc_1_nocaptcha",
-                ".nc_wrapper",
-                ".nc-container"
+                "#captcha-loading"
             ]
             
             retry_button = None
@@ -3454,13 +3478,17 @@ class XianyuSliderStealth:
                         # 获取元素文本内容
                         element_text = ""
                         try:
-                            element_text = element.text_content()
+                            element_text = (element.text_content() or "").strip()
                         except:
                             pass
-                        
-                        logger.info(f"【{self.pure_user_id}】找到验证失败提示: {selector}, 文本: {element_text}")
-                        retry_button = element
-                        break
+
+                        # 仅当文本命中失败关键词时才判定失败，避免把通用容器误判为失败
+                        if selector.startswith("text=") or any(k in element_text for k in failure_keywords):
+                            logger.info(f"【{self.pure_user_id}】找到验证失败提示: {selector}, 文本: {element_text}")
+                            retry_button = element
+                            break
+                        else:
+                            logger.debug(f"【{self.pure_user_id}】跳过非失败提示元素: {selector}, 文本: {element_text}")
                 except:
                     continue
             
@@ -3529,23 +3557,28 @@ class XianyuSliderStealth:
                     element = target_frame.query_selector(selector)
                     if element:
                         try:
-                            # 获取元素位置，点击中心
+                            # 优先使用元素自身点击（Frame/Page 都支持）
+                            try:
+                                element.click(timeout=1200)
+                                logger.info(f"【{self.pure_user_id}】✅ 已点击{desc}: {selector} (element.click)")
+                                clicked = True
+                                time.sleep(0.3)
+                                break
+                            except Exception as element_click_e:
+                                logger.debug(f"【{self.pure_user_id}】element.click 失败，回退坐标点击: {element_click_e}")
+
+                            # 回退：获取元素位置，使用 page.mouse 点击中心
                             box = element.bounding_box()
                             if box:
                                 click_x = box['x'] + box['width'] / 2
                                 click_y = box['y'] + box['height'] / 2
-                                target_frame.mouse.click(click_x, click_y)
+                                self.page.mouse.click(click_x, click_y)
                                 logger.info(f"【{self.pure_user_id}】✅ 已点击{desc}: {selector} (位置: {click_x:.1f}, {click_y:.1f})")
                                 clicked = True
                                 time.sleep(0.3)  # 短暂等待
                                 break
                             else:
-                                # 如果无法获取位置，直接点击元素
-                                element.click(timeout=1000)
-                                logger.info(f"【{self.pure_user_id}】✅ 已点击{desc}: {selector}")
-                                clicked = True
-                                time.sleep(0.3)
-                                break
+                                logger.debug(f"【{self.pure_user_id}】元素无可用边界框，跳过 {selector}")
                         except Exception as click_e:
                             logger.debug(f"【{self.pure_user_id}】点击{desc} {selector} 失败: {click_e}")
                             continue
@@ -3577,8 +3610,13 @@ class XianyuSliderStealth:
         - 增加重试间隔冷却时间，避免触发反爬机制
         - 第1次失败后等待2-3秒，第2次失败后等待3-5秒
         """
+        slider_mode = str(getattr(self, 'slider_mode', 'auto') or 'auto').strip().lower()
+        if slider_mode == 'manual':
+            return self._wait_for_manual_slider(max_wait_seconds=300, check_interval=2)
+
         failure_records = []
         current_strategy = 'ultra_fast_optimized'  # 优化后的极速策略
+        adaptive_distance_bias = 0.0
 
         for attempt in range(1, max_retries + 1):
             try:
@@ -3586,23 +3624,24 @@ class XianyuSliderStealth:
 
                 # 如果不是第一次尝试，使用渐进式等待策略
                 if attempt > 1:
-                    # 🔧 2026-01-28 优化：刷新页面获取新滑块，适当等待
-                    # 第2次等待2-3秒，第3次等待3-4秒
-                    base_delay = 2.0 + (attempt - 1) * 1.0  # 基础2秒，每次增加1秒
-                    retry_delay = random.uniform(base_delay, base_delay + 1.0)
-                    logger.info(f"【{self.pure_user_id}】⏳ 等待{retry_delay:.1f}秒后刷新重试...")
+                    base_delay = 1.6 + (attempt - 1) * 0.8
+                    retry_delay = random.uniform(base_delay, base_delay + 0.8)
+                    logger.info(f"【{self.pure_user_id}】⏳ 等待{retry_delay:.1f}秒后准备重试...")
                     time.sleep(retry_delay)
 
-                    # 🔑 关键修复：刷新页面获取新的滑块挑战（提高重试成功率）
-                    logger.info(f"【{self.pure_user_id}】🔄 刷新页面获取新的滑块挑战...")
-                    try:
-                        self.page.reload(wait_until='networkidle', timeout=15000)
-                        time.sleep(1.0)  # 等待页面稳定
-                        logger.info(f"【{self.pure_user_id}】✅ 页面刷新完成，准备重新检测滑块")
-                    except Exception as refresh_error:
-                        logger.warning(f"【{self.pure_user_id}】⚠️ 页面刷新失败: {refresh_error}，尝试点击重置")
-                        # 刷新失败时回退到点击重置方式
+                    # 第2次优先软重置，减少频繁刷新；第3次再强刷新拿新挑战
+                    if attempt == 2:
+                        logger.info(f"【{self.pure_user_id}】🔄 第2次优先软重置滑块")
                         self.click_to_reset_slider()
+                    else:
+                        logger.info(f"【{self.pure_user_id}】🔄 第{attempt}次执行页面刷新获取新挑战")
+                        try:
+                            self.page.reload(wait_until='networkidle', timeout=15000)
+                            time.sleep(1.0)  # 等待页面稳定
+                            logger.info(f"【{self.pure_user_id}】✅ 页面刷新完成，准备重新检测滑块")
+                        except Exception as refresh_error:
+                            logger.warning(f"【{self.pure_user_id}】⚠️ 页面刷新失败: {refresh_error}，尝试点击重置")
+                            self.click_to_reset_slider()
 
                     # 清除缓存的frame引用，强制重新检测滑块位置
                     if hasattr(self, '_detected_slider_frame'):
@@ -3624,66 +3663,133 @@ class XianyuSliderStealth:
                 if slide_distance <= 0:
                     logger.error(f"【{self.pure_user_id}】滑动距离计算失败")
                     continue
-                
-                # 3. 生成人类化轨迹（传递尝试次数以增加随机扰动）
-                trajectory = self.generate_human_trajectory(slide_distance, attempt=attempt)
-                if not trajectory:
-                    logger.error(f"【{self.pure_user_id}】轨迹生成失败")
-                    continue
-                
-                # 4. 模拟滑动
-                if not self.simulate_slide(slider_button, trajectory):
-                    logger.error(f"【{self.pure_user_id}】滑动模拟失败")
-                    continue
-                
-                # 5. 检查验证结果（极速模式）
-                if self.check_verification_success_fast(slider_button):
-                    logger.info(f"【{self.pure_user_id}】✅ 滑块验证成功! (第{attempt}次尝试)")
-                    
-                    # 📊 记录策略成功
-                    strategy_stats.record_attempt(attempt, current_strategy, success=True)
-                    logger.info(f"【{self.pure_user_id}】📊 记录策略: 第{attempt}次-{current_strategy}策略-成功")
-                    
-                    # 🤖 记录到自适应策略管理器
-                    if hasattr(self, 'current_trajectory_data'):
-                        used_strategy = self.current_trajectory_data.get("random_params", {}).get("strategy", "unknown")
-                        adaptive_strategy_manager.record_result(used_strategy, success=True)
-                    
-                    # 保存成功记录用于学习
-                    if self.enable_learning and hasattr(self, 'current_trajectory_data'):
-                        self._save_success_record(self.current_trajectory_data)
-                        logger.info(f"【{self.pure_user_id}】已保存成功记录用于参数优化")
-                    
-                    # 如果不是第一次就成功，记录重试信息
-                    if attempt > 1:
-                        logger.info(f"【{self.pure_user_id}】经过{attempt}次尝试后验证成功")
-                    
-                    # 输出当前统计摘要
-                    strategy_stats.log_summary()
-                    # 🤖 输出自适应策略统计
-                    logger.info(adaptive_strategy_manager.get_stats_summary())
-                    
-                    return True
+
+                # 3. 距离微调候选：同一轮内尝试多个距离，减少“每次都整页刷新”的成本
+                offset_candidates = [adaptive_distance_bias]
+                if attempt == 1:
+                    offset_candidates.extend([-1.6, 1.8])
+                elif attempt == 2:
+                    offset_candidates.extend([2.2, -2.4])
                 else:
-                    logger.warning(f"【{self.pure_user_id}】❌ 第{attempt}次验证失败")
-                    
+                    offset_candidates.extend([-2.8, 2.8])
+
+                distance_candidates: List[float] = []
+                for offset in offset_candidates:
+                    candidate = round(max(5.0, slide_distance + offset), 2)
+                    if all(abs(candidate - existing) > 0.35 for existing in distance_candidates):
+                        distance_candidates.append(candidate)
+                    if len(distance_candidates) >= 3:
+                        break
+
+                logger.info(
+                    f"【{self.pure_user_id}】第{attempt}次距离候选: "
+                    f"{', '.join([f'{d:.2f}px' for d in distance_candidates])}"
+                )
+
+                for sub_idx, candidate_distance in enumerate(distance_candidates, start=1):
+                    logger.info(
+                        f"【{self.pure_user_id}】第{attempt}次-子尝试{sub_idx}/{len(distance_candidates)}: "
+                        f"目标距离 {candidate_distance:.2f}px（基准{slide_distance:.2f}px，偏移{candidate_distance - slide_distance:+.2f}px）"
+                    )
+
+                    # 子尝试之间重置后，原 ElementHandle 可能失效，需重新抓取
+                    active_slider_button = slider_button
+                    if sub_idx > 1:
+                        try:
+                            refreshed = self.find_slider_elements(fast_mode=True)
+                            if all(refreshed):
+                                _, active_slider_button, _ = refreshed
+                                logger.debug(f"【{self.pure_user_id}】子尝试{sub_idx}已刷新滑块句柄")
+                            else:
+                                logger.warning(f"【{self.pure_user_id}】子尝试{sub_idx}刷新滑块句柄失败，沿用旧句柄")
+                        except Exception as refresh_elem_err:
+                            logger.warning(f"【{self.pure_user_id}】子尝试{sub_idx}刷新滑块句柄异常: {refresh_elem_err}")
+
+                    # 3.1 生成人类化轨迹（子尝试序号参与扰动）
+                    trajectory = self.generate_human_trajectory(
+                        candidate_distance,
+                        attempt=((attempt - 1) * len(distance_candidates) + sub_idx)
+                    )
+                    if not trajectory:
+                        logger.error(f"【{self.pure_user_id}】轨迹生成失败")
+                        continue
+
+                    # 3.2 模拟滑动
+                    verification_slider_button = active_slider_button
+                    if not self.simulate_slide(active_slider_button, trajectory):
+                        logger.warning(f"【{self.pure_user_id}】滑动模拟失败，尝试刷新句柄后重试同一子尝试")
+                        try:
+                            refreshed = self.find_slider_elements(fast_mode=True)
+                            if all(refreshed):
+                                _, retry_slider_button, _ = refreshed
+                                verification_slider_button = retry_slider_button
+                                if not self.simulate_slide(retry_slider_button, trajectory):
+                                    logger.error(f"【{self.pure_user_id}】滑动模拟失败（刷新句柄后仍失败）")
+                                    continue
+                            else:
+                                logger.error(f"【{self.pure_user_id}】滑动模拟失败且无法刷新滑块句柄")
+                                continue
+                        except Exception as retry_slide_err:
+                            logger.error(f"【{self.pure_user_id}】滑动模拟重试异常: {retry_slide_err}")
+                            continue
+
+                    # 3.3 检查验证结果（极速模式）
+                    if self.check_verification_success_fast(verification_slider_button):
+                        logger.info(f"【{self.pure_user_id}】✅ 滑块验证成功! (第{attempt}次-子尝试{sub_idx})")
+
+                        # 📊 记录策略成功
+                        strategy_stats.record_attempt(attempt, current_strategy, success=True)
+                        logger.info(f"【{self.pure_user_id}】📊 记录策略: 第{attempt}次-{current_strategy}策略-成功")
+
+                        # 🤖 记录到自适应策略管理器
+                        if hasattr(self, 'current_trajectory_data'):
+                            used_strategy = self.current_trajectory_data.get("random_params", {}).get("strategy", "unknown")
+                            adaptive_strategy_manager.record_result(used_strategy, success=True)
+
+                        # 保存成功记录用于学习
+                        if self.enable_learning and hasattr(self, 'current_trajectory_data'):
+                            self._save_success_record(self.current_trajectory_data)
+                            logger.info(f"【{self.pure_user_id}】已保存成功记录用于参数优化")
+
+                        # 如果不是第一次就成功，记录重试信息
+                        if attempt > 1 or sub_idx > 1:
+                            logger.info(f"【{self.pure_user_id}】经过第{attempt}轮第{sub_idx}个候选后验证成功")
+
+                        # 输出当前统计摘要
+                        strategy_stats.log_summary()
+                        logger.info(adaptive_strategy_manager.get_stats_summary())
+                        return True
+
+                    # 子尝试失败
+                    logger.warning(f"【{self.pure_user_id}】❌ 第{attempt}次-子尝试{sub_idx}验证失败")
+
                     # 📊 记录策略失败
                     strategy_stats.record_attempt(attempt, current_strategy, success=False)
                     logger.info(f"【{self.pure_user_id}】📊 记录策略: 第{attempt}次-{current_strategy}策略-失败")
-                    
+
                     # 🤖 记录到自适应策略管理器
                     if hasattr(self, 'current_trajectory_data'):
                         used_strategy = self.current_trajectory_data.get("random_params", {}).get("strategy", "unknown")
                         adaptive_strategy_manager.record_result(used_strategy, success=False)
-                    
+
                     # 分析失败原因
                     if hasattr(self, 'current_trajectory_data'):
-                        failure_info = self._analyze_failure(attempt, slide_distance, self.current_trajectory_data)
+                        failure_info = self._analyze_failure(attempt, candidate_distance, self.current_trajectory_data)
+                        failure_info["sub_attempt"] = sub_idx
+                        failure_info["base_distance"] = slide_distance
                         failure_records.append(failure_info)
-                    
-                    # 如果不是最后一次尝试，继续
-                    if attempt < max_retries:
-                        continue
+
+                    # 更新下一轮距离偏移：失败后翻转并注入轻微随机扰动
+                    adaptive_distance_bias = max(
+                        -3.2,
+                        min(3.2, (adaptive_distance_bias * -0.6) + random.uniform(-0.9, 0.9))
+                    )
+                    logger.info(f"【{self.pure_user_id}】更新自适应距离偏移: {adaptive_distance_bias:+.2f}px")
+
+                    # 同一轮还有候选时，优先软重置，不立刻整页刷新
+                    if sub_idx < len(distance_candidates):
+                        self.click_to_reset_slider()
+                        time.sleep(random.uniform(0.35, 0.8))
                 
             except Exception as e:
                 logger.error(f"【{self.pure_user_id}】第{attempt}次处理滑块验证时出错: {str(e)}")
@@ -3703,6 +3809,71 @@ class XianyuSliderStealth:
         # 输出当前统计摘要
         strategy_stats.log_summary()
         
+        return False
+
+    def _is_slider_present(self) -> bool:
+        """快速检测滑块是否仍在页面中（主页面 + frame）。"""
+        if not hasattr(self, 'page') or not self.page:
+            return False
+        slider_selectors = [
+            "#nc_1_n1z",
+            ".nc-container",
+            ".nc_scale",
+            ".nc-wrapper",
+            "#baxia-dialog-content",
+            "#nocaptcha"
+        ]
+        try:
+            for selector in slider_selectors:
+                try:
+                    elem = self.page.query_selector(selector)
+                    if elem and elem.is_visible():
+                        return True
+                except Exception:
+                    pass
+            for frame in self.page.frames:
+                for selector in slider_selectors:
+                    try:
+                        elem = frame.query_selector(selector)
+                        if elem and elem.is_visible():
+                            return True
+                    except Exception:
+                        pass
+        except Exception:
+            return False
+        return False
+
+    def _wait_for_manual_slider(self, max_wait_seconds: int = 300, check_interval: int = 2) -> bool:
+        """手动模式：不自动拖动，等待用户在可视浏览器中完成滑块。"""
+        if not hasattr(self, 'page') or not self.page:
+            logger.error(f"【{self.pure_user_id}】手动滑块模式失败：页面对象不存在")
+            return False
+        if self.headless:
+            logger.error(f"【{self.pure_user_id}】手动滑块模式失败：当前为无头模式，请开启 show_browser")
+            return False
+
+        logger.warning(f"【{self.pure_user_id}】已启用手动滑块模式，请在浏览器中手动完成验证...")
+        waited = 0
+        while waited < max_wait_seconds:
+            try:
+                # 登录已完成时直接成功
+                if self._check_login_success_by_element(self.page):
+                    logger.success(f"【{self.pure_user_id}】✅ 手动滑块完成，登录状态已确认")
+                    return True
+
+                # 滑块消失后也判定为通过，让后续流程继续检查登录状态
+                if not self._is_slider_present():
+                    logger.info(f"【{self.pure_user_id}】手动滑块已消失，继续后续登录流程检测")
+                    return True
+            except Exception as e:
+                logger.debug(f"【{self.pure_user_id}】手动滑块检测中异常: {e}")
+
+            if waited % 10 == 0:
+                logger.info(f"【{self.pure_user_id}】等待手动滑块验证中... ({waited}/{max_wait_seconds}秒)")
+            time.sleep(check_interval)
+            waited += check_interval
+
+        logger.error(f"【{self.pure_user_id}】手动滑块等待超时（{max_wait_seconds}秒）")
         return False
     
     def close_browser(self):
@@ -4430,13 +4601,21 @@ class XianyuSliderStealth:
             logger.debug(traceback.format_exc())
             return None
     
-    def login_with_password_playwright(self, account: str, password: str, show_browser: bool = False, notification_callback: Optional[Callable] = None) -> dict:
+    def login_with_password_playwright(
+        self,
+        account: str,
+        password: str,
+        show_browser: bool = False,
+        slider_mode: str = "auto",
+        notification_callback: Optional[Callable] = None
+    ) -> dict:
         """使用Playwright进行密码登录（新方法，替代DrissionPage）
         
         Args:
             account: 登录账号（必填）
             password: 登录密码（必填）
             show_browser: 是否显示浏览器窗口（默认False为无头模式）
+            slider_mode: 滑块模式（auto/manual）
             notification_callback: 可选的通知回调函数，用于发送二维码/人脸验证通知（接受错误消息字符串作为参数）
         
         Returns:
@@ -4453,9 +4632,17 @@ class XianyuSliderStealth:
                 logger.error(f"【{self.pure_user_id}】账号或密码不能为空")
                 return None
             
+            self.slider_mode = str(slider_mode or "auto").strip().lower()
+            if self.slider_mode not in {"auto", "manual"}:
+                self.slider_mode = "auto"
+            if self.slider_mode == "manual" and not show_browser:
+                show_browser = True
+                logger.warning(f"【{self.pure_user_id}】手动滑块模式已强制开启可视浏览器")
+
             browser_mode = "有头" if show_browser else "无头"
             logger.info(f"【{self.pure_user_id}】开始{browser_mode}模式密码登录流程（使用Playwright）...")
             logger.info(f"【{self.pure_user_id}】账号: {account}")
+            logger.info(f"【{self.pure_user_id}】滑块模式: {self.slider_mode}")
             logger.info("=" * 60)
             
             # 启动浏览器（使用持久化上下文）

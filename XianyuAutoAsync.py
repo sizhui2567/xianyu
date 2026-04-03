@@ -1,5 +1,6 @@
 import asyncio
 import json
+import hashlib
 import re
 import time
 import base64
@@ -22,7 +23,7 @@ from config import (
 import sys
 import aiohttp
 from collections import defaultdict
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from db_manager import db_manager
 
 # 滑块验证补丁已废弃，使用集成的 Playwright 登录方法
@@ -227,6 +228,29 @@ class XianyuLive:
     # 扫码登录token预热缓存，避免扫码成功后正式任务立即再次刷新token
     _qr_prewarmed_tokens = {}  # {cookie_id: {'token': str, 'timestamp': float}}
     _qr_prewarmed_token_ttl = 180  # 秒
+    _default_proxy_capture_keywords = [
+        "代拍", "代练", "账号", "帐号", "区服", "服务器", "服务区", "大区",
+        "角色", "角色名", "游戏名", "昵称", "联系方式", "联系",
+        "微信", "vx", "vx号", "qq", "手机号", "电话", "充值账号", "收货账号"
+    ]
+
+    _pending_ship_auto_message_enabled_key = "pending_ship_auto_message_enabled"
+    _pending_ship_auto_message_template_key = "pending_ship_auto_message_template"
+    _pending_ship_auto_message_type = "pending_ship_notice_v1"
+    _pending_ship_auto_message_default_template = "您好，订单已付款成功，我们会尽快安排发货。如需补充信息请直接回复本消息。"
+    _proxy_capture_auto_message_enabled_key = "proxy_capture_auto_message_enabled"
+    _proxy_capture_auto_message_template_key = "proxy_capture_auto_message_template"
+    _proxy_capture_auto_message_type = "proxy_capture_ack_v1"
+    _proxy_capture_auto_message_default_template = "已收到您的信息，我们将按备注内容处理并尽快发货。"
+    _notification_event_settings_key_prefix = "notification_event_settings:"
+    _notification_event_defaults = {
+        "message_received": True,
+        "order_created": True,
+        "proxy_info_captured": True,
+        "delivery_result": True,
+        "risk_alert": True,
+    }
+    _order_created_notify_message_type = "order_created_notify_v1"
 
     @classmethod
     def _cleanup_qr_prewarmed_tokens(cls):
@@ -270,6 +294,44 @@ class XianyuLive:
         if not cookie_id:
             return
         cls._qr_prewarmed_tokens.pop(cookie_id, None)
+
+    @classmethod
+    def invalidate_proxy_keyword_cache(cls, cookie_id: Optional[str] = None, user_id: Optional[int] = None):
+        """使运行中实例的代拍关键词缓存失效，配置更新后立即生效。"""
+        try:
+            for cid, instance in (cls._instances or {}).items():
+                if cookie_id and str(cid) != str(cookie_id):
+                    continue
+                if user_id is not None:
+                    instance_user_id = int(getattr(instance, 'user_id', 0) or 0)
+                    if instance_user_id != int(user_id):
+                        continue
+                try:
+                    instance._proxy_keywords_cache = []
+                    instance._proxy_keywords_cache_expire_at = 0.0
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    @classmethod
+    def invalidate_notification_event_settings_cache(cls, cookie_id: Optional[str] = None, user_id: Optional[int] = None):
+        """使运行中实例的通知事件配置缓存失效，配置更新后立即生效。"""
+        try:
+            for cid, instance in (cls._instances or {}).items():
+                if cookie_id and str(cid) != str(cookie_id):
+                    continue
+                if user_id is not None:
+                    instance_user_id = int(getattr(instance, 'user_id', 0) or 0)
+                    if instance_user_id != int(user_id):
+                        continue
+                try:
+                    instance._notification_event_settings_cache = dict(cls._notification_event_defaults)
+                    instance._notification_event_settings_cache_expire_at = 0.0
+                except Exception:
+                    continue
+        except Exception:
+            pass
     
     def _safe_str(self, e):
         """安全地将异常转换为字符串"""
@@ -814,6 +876,12 @@ class XianyuLive:
         self.cookie_id = cookie_id  # 唯一账号标识
         self.cookies_str = cookies_str  # 保存原始cookie字符串
         self.user_id = user_id  # 保存用户ID，用于token刷新时保持正确的所有者关系
+        self._proxy_keywords_cache: List[str] = []
+        self._proxy_keywords_cache_expire_at = 0.0
+        self._proxy_keywords_cache_ttl_seconds = 60
+        self._notification_event_settings_cache = dict(self._notification_event_defaults)
+        self._notification_event_settings_cache_expire_at = 0.0
+        self._notification_event_settings_cache_ttl_seconds = 60
         self.base_url = WEBSOCKET_URL
 
         if 'unb' not in self.cookies:
@@ -951,7 +1019,7 @@ class XianyuLive:
         self.processed_message_ids = {}  # 存储已处理的消息ID和时间戳 {message_id: timestamp}
         self.processed_message_ids_lock = asyncio.Lock()  # 消息ID去重的锁
         self.processed_message_ids_max_size = 10000  # 最大保存10000个消息ID，防止内存泄漏
-        self.message_expire_time = 3600  # 消息过期时间（秒），默认1小时后可以重复回复
+        self._message_expire_time = 3600  # 消息过期时间（秒），默认1小时后可以重复回复
 
         # 订单详情补抓任务：详情首次超时时，后台再补抓一次，避免整单丢失
         self.order_detail_retry_tasks = {}
@@ -973,6 +1041,19 @@ class XianyuLive:
             return int(val) if val else self._message_debounce_delay
         except Exception:
             return self._message_debounce_delay
+
+    @property
+    def message_expire_time(self):
+        """动态读取“同一消息可重复回复间隔（秒）”，修改后无需重启"""
+        try:
+            from db_manager import db_manager
+            val = db_manager.get_system_setting('message_repeat_reply_seconds')
+            if val is None or str(val).strip() == "":
+                return self._message_expire_time
+            seconds = int(float(val))
+            return max(10, min(seconds, 86400))
+        except Exception:
+            return self._message_expire_time
 
     def _init_order_status_handler(self):
         """初始化订单状态处理器"""
@@ -1124,6 +1205,94 @@ class XianyuLive:
             log_prefix=log_prefix,
         )
 
+    @staticmethod
+    def _dedupe_order_candidates_by_id(candidates: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        """按 order_id 去重订单候选列表，保持原有顺序。"""
+        deduped: List[Dict[str, Any]] = []
+        seen_order_ids: set = set()
+        for candidate in (candidates or []):
+            order = candidate or {}
+            order_id = str(order.get("order_id") or "").strip()
+            if not order_id or order_id in seen_order_ids:
+                continue
+            seen_order_ids.add(order_id)
+            deduped.append(order)
+        return deduped
+
+    def _resolve_strict_proxy_capture_order(self, *, chat_id: str, buyer_id: str, item_id: str,
+                                            msg_id: str, minutes: int = 720) -> Optional[Dict[str, Any]]:
+        """严格分单：仅在唯一候选时返回订单；多候选视为歧义并拒绝自动归单。"""
+        normalized_sid = str(chat_id or "").strip()
+        normalized_buyer_id = str(buyer_id or "").strip()
+        normalized_item_id = str(item_id or "").strip()
+
+        query_plan: List[Dict[str, Any]] = []
+        seen_signatures = set()
+
+        def add_query(label: str, sid_value: Optional[str], buyer_value: Optional[str], item_value: Optional[str]):
+            signature = (str(sid_value or "").strip(), str(buyer_value or "").strip(), str(item_value or "").strip())
+            if signature in seen_signatures:
+                return
+            if not any(signature):
+                return
+            seen_signatures.add(signature)
+            query_plan.append({
+                "label": label,
+                "sid": signature[0] or None,
+                "buyer_id": signature[1] or None,
+                "item_id": signature[2] or None,
+            })
+
+        add_query("sid+buyer+item", normalized_sid, normalized_buyer_id, normalized_item_id)
+        add_query("sid+buyer", normalized_sid, normalized_buyer_id, None)
+        add_query("buyer+item", None, normalized_buyer_id, normalized_item_id)
+        add_query("sid+item", normalized_sid, None, normalized_item_id)
+        add_query("sid", normalized_sid, None, None)
+        add_query("buyer", None, normalized_buyer_id, None)
+
+        for query in query_plan:
+            try:
+                candidates = db_manager.find_recent_orders_by_match_context(
+                    sid=query["sid"],
+                    buyer_id=query["buyer_id"],
+                    item_id=query["item_id"],
+                    cookie_id=self.cookie_id,
+                    statuses=['pending_ship'],
+                    minutes=minutes,
+                    limit=10
+                ) or []
+            except Exception as query_error:
+                logger.debug(
+                    f"【{self.cookie_id}】[{msg_id}] 严格分单查单异常: query={query['label']}, "
+                    f"error={self._safe_str(query_error)}"
+                )
+                continue
+
+            unique_candidates = self._dedupe_order_candidates_by_id(candidates)
+            if not unique_candidates:
+                continue
+
+            if len(unique_candidates) == 1:
+                selected = unique_candidates[0]
+                logger.info(
+                    f"【{self.cookie_id}】[{msg_id}] 严格分单命中唯一订单: "
+                    f"query={query['label']}, order_id={selected.get('order_id')}, "
+                    f"buyer_id={selected.get('buyer_id')}, item_id={selected.get('item_id')}, sid={selected.get('sid')}"
+                )
+                return selected
+
+            preview = ", ".join(
+                f"{str(order.get('order_id') or '').strip()}({str(order.get('order_status') or '').strip() or 'unknown'})"
+                for order in unique_candidates[:5]
+            )
+            logger.warning(
+                f"【{self.cookie_id}】[{msg_id}] 严格分单发现多候选订单，拒绝自动归单: "
+                f"query={query['label']}, candidates={len(unique_candidates)}, orders=[{preview}]"
+            )
+            return None
+
+        return None
+
     def _lookup_delivery_order_by_sid(self, sid: str, *, minutes: int = 10,
                                       log_prefix: str = "") -> Dict[str, Any]:
         """根据 sid 查找简化发货对应订单，并区分是否已处理/已关闭。"""
@@ -1147,6 +1316,18 @@ class XianyuLive:
         except Exception as lookup_error:
             logger.error(f"{log_prefix} sid兜底查单异常: {self._safe_str(lookup_error)}")
             return {"match_type": "error", "order": None}
+
+        pending_orders = self._dedupe_order_candidates_by_id(pending_orders)
+        if len(pending_orders) > 1:
+            preview = ", ".join(
+                f"{str(order.get('order_id') or '').strip()}({str(order.get('order_status') or '').strip() or 'unknown'})"
+                for order in pending_orders[:5]
+            )
+            logger.warning(
+                f"{log_prefix} sid兜底查单出现多候选待发货订单，拒绝自动归单: "
+                f"sid={normalized_sid}, candidates={len(pending_orders)}, orders=[{preview}]"
+            )
+            return {"match_type": "ambiguous", "order": None}
 
         if pending_orders:
             order = pending_orders[0]
@@ -1173,6 +1354,18 @@ class XianyuLive:
         except Exception as lookup_error:
             logger.error(f"{log_prefix} sid兜底查单异常: {self._safe_str(lookup_error)}")
             return {"match_type": "error", "order": None}
+
+        recent_orders = self._dedupe_order_candidates_by_id(recent_orders)
+        if len(recent_orders) > 1:
+            preview = ", ".join(
+                f"{str(order.get('order_id') or '').strip()}({str(order.get('order_status') or '').strip() or 'unknown'})"
+                for order in recent_orders[:5]
+            )
+            logger.warning(
+                f"{log_prefix} sid兜底查单出现多候选订单，拒绝自动归单: "
+                f"sid={normalized_sid}, candidates={len(recent_orders)}, orders=[{preview}]"
+            )
+            return {"match_type": "ambiguous", "order": None}
 
         if not recent_orders:
             return {"match_type": "missing", "order": None}
@@ -1412,6 +1605,808 @@ class XianyuLive:
             'item_id': item_id,
         }
 
+    @classmethod
+    def _parse_proxy_capture_keywords(cls, raw_value: Any) -> List[str]:
+        if raw_value is None:
+            return []
+
+        values: List[str] = []
+        if isinstance(raw_value, (list, tuple, set)):
+            values = [str(v or "").strip() for v in raw_value]
+        else:
+            text = str(raw_value or "").strip()
+            if not text:
+                return []
+            parsed = None
+            if text.startswith("[") and text.endswith("]"):
+                try:
+                    parsed = json.loads(text)
+                except Exception:
+                    parsed = None
+            if isinstance(parsed, list):
+                values = [str(v or "").strip() for v in parsed]
+            else:
+                values = [part.strip() for part in re.split(r"[\n\r,，;；|]+", text)]
+
+        normalized: List[str] = []
+        for keyword in values:
+            if not keyword:
+                continue
+            clipped = keyword[:32]
+            if clipped not in normalized:
+                normalized.append(clipped)
+            if len(normalized) >= 100:
+                break
+        return normalized
+
+    def _get_proxy_capture_keywords(self) -> List[str]:
+        now = time.time()
+        if now < self._proxy_keywords_cache_expire_at:
+            return self._proxy_keywords_cache
+
+        keywords: List[str] = []
+        try:
+            user_id = self.user_id
+            if not user_id:
+                cookie_info = db_manager.get_cookie_details(self.cookie_id) or {}
+                user_id = cookie_info.get("user_id")
+
+            if user_id:
+                setting = db_manager.get_user_setting(int(user_id), "proxy_capture_keywords")
+                if setting and setting.get("value") is not None:
+                    keywords = self._parse_proxy_capture_keywords(setting.get("value"))
+        except Exception as e:
+            logger.debug(f"【{self.cookie_id}】读取代拍采集关键词配置失败: {self._safe_str(e)}")
+
+        self._proxy_keywords_cache = keywords
+        self._proxy_keywords_cache_expire_at = now + max(10, int(self._proxy_keywords_cache_ttl_seconds))
+        return keywords
+
+    @classmethod
+    def _build_notification_event_settings_key(cls, cookie_id: str) -> str:
+        return f"{cls._notification_event_settings_key_prefix}{str(cookie_id or '').strip()}"
+
+    @staticmethod
+    def _parse_bool_flag(raw_value: Any, default: bool = False) -> bool:
+        if isinstance(raw_value, bool):
+            return raw_value
+        if raw_value is None:
+            return bool(default)
+        text = str(raw_value or "").strip().lower()
+        if not text:
+            return bool(default)
+        if text in {"1", "true", "yes", "on", "y", "enable", "enabled"}:
+            return True
+        if text in {"0", "false", "no", "off", "n", "disable", "disabled"}:
+            return False
+        return bool(default)
+
+    @classmethod
+    def _normalize_notification_event_settings(cls, raw_value: Any) -> Dict[str, bool]:
+        normalized = dict(cls._notification_event_defaults)
+        if raw_value is None:
+            return normalized
+
+        parsed: Any = raw_value
+        if isinstance(raw_value, str):
+            text = raw_value.strip()
+            if not text:
+                return normalized
+            try:
+                parsed = json.loads(text)
+            except Exception:
+                return normalized
+        if not isinstance(parsed, dict):
+            return normalized
+
+        for key, default_value in cls._notification_event_defaults.items():
+            if key in parsed:
+                normalized[key] = cls._parse_bool_flag(parsed.get(key), default_value)
+        return normalized
+
+    def _get_notification_event_settings(self) -> Dict[str, bool]:
+        now = time.time()
+        if now < self._notification_event_settings_cache_expire_at:
+            return self._notification_event_settings_cache
+
+        settings = dict(self._notification_event_defaults)
+        try:
+            user_id = self.user_id
+            if not user_id:
+                cookie_info = db_manager.get_cookie_details(self.cookie_id) or {}
+                user_id = cookie_info.get("user_id")
+            if user_id:
+                key = self._build_notification_event_settings_key(self.cookie_id)
+                setting = db_manager.get_user_setting(int(user_id), key)
+                if setting and setting.get("value") is not None:
+                    settings = self._normalize_notification_event_settings(setting.get("value"))
+        except Exception as e:
+            logger.debug(f"【{self.cookie_id}】读取通知事件配置失败: {self._safe_str(e)}")
+
+        self._notification_event_settings_cache = settings
+        self._notification_event_settings_cache_expire_at = now + max(10, int(self._notification_event_settings_cache_ttl_seconds))
+        return settings
+
+    def _is_notification_event_enabled(self, event_key: str, default: bool = True) -> bool:
+        settings = self._get_notification_event_settings()
+        if event_key not in settings:
+            return bool(default)
+        return bool(settings.get(event_key))
+
+    async def _dispatch_notification_message(self, notifications: List[Dict[str, Any]], message: str, attachment_path: str = None) -> bool:
+        """将文本消息发送到账号已配置通知渠道。"""
+        if not notifications:
+            return False
+
+        sent = False
+        for notification in notifications:
+            if not notification.get('enabled', True):
+                continue
+
+            channel_type = notification.get('channel_type')
+            channel_config = notification.get('channel_config')
+            try:
+                config_data = self._parse_notification_config(channel_config)
+                match channel_type:
+                    case 'qq':
+                        await self._send_qq_notification(config_data, message)
+                        sent = True
+                    case 'ding_talk' | 'dingtalk':
+                        await self._send_dingtalk_notification(config_data, message)
+                        sent = True
+                    case 'feishu' | 'lark':
+                        await self._send_feishu_notification(config_data, message)
+                        sent = True
+                    case 'bark':
+                        await self._send_bark_notification(config_data, message)
+                        sent = True
+                    case 'email':
+                        await self._send_email_notification(config_data, message, attachment_path)
+                        sent = True
+                    case 'webhook':
+                        await self._send_webhook_notification(config_data, message)
+                        sent = True
+                    case 'wechat':
+                        await self._send_wechat_notification(config_data, message)
+                        sent = True
+                    case 'telegram':
+                        await self._send_telegram_notification(config_data, message)
+                        sent = True
+                    case _:
+                        logger.warning(f"不支持的通知渠道类型: {channel_type}")
+            except Exception as notify_error:
+                logger.error(f"发送通知失败 ({notification.get('channel_name', 'Unknown')}): {self._safe_str(notify_error)}")
+        return sent
+
+    async def _send_event_notification(self, event_key: str, message: str, dedupe_key: str = None, cooldown_seconds: int = 120) -> bool:
+        """按事件开关发送通知，并做短周期防重复。"""
+        if not message:
+            return False
+        if not self._is_notification_event_enabled(event_key, True):
+            logger.debug(f"【{self.cookie_id}】通知事件未启用，跳过发送: {event_key}")
+            return False
+
+        marker_source = dedupe_key or hashlib.md5(message.encode("utf-8")).hexdigest()
+        marker_key = f"event::{event_key}::{marker_source}"
+        current_time = time.time()
+        async with self.notification_lock:
+            last_time = float(self.last_notification_time.get(marker_key, 0) or 0)
+            if current_time - last_time < max(10, int(cooldown_seconds or 120)):
+                return False
+            self.last_notification_time[marker_key] = current_time
+            expired_keys = [
+                key for key, timestamp in self.last_notification_time.items()
+                if current_time - float(timestamp or 0) > 7200
+            ]
+            for key in expired_keys:
+                del self.last_notification_time[key]
+
+        notifications = db_manager.get_account_notifications(self.cookie_id)
+        if not notifications:
+            logger.debug(f"【{self.cookie_id}】未配置消息通知渠道，跳过事件通知: {event_key}")
+            return False
+        return await self._dispatch_notification_message(notifications, message)
+
+    @staticmethod
+    def _truncate_notification_field(value: Any, limit: int = 120) -> str:
+        text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
+        if len(text) <= limit:
+            return text
+        return text[:limit] + "..."
+
+    async def _notify_order_created(self, order: Dict[str, Any], source_msg_id: str = None) -> None:
+        """发送新订单通知（事件开关控制）。"""
+        try:
+            order_id = str(order.get("order_id") or "").strip()
+            if not order_id:
+                return
+            if not self._is_notification_event_enabled("order_created", True):
+                return
+
+            summary_lines = [
+                "新订单通知",
+                f"账号: {self.cookie_id}",
+                f"订单ID: {order_id}",
+            ]
+            item_id = self._truncate_notification_field(order.get("item_id"), 64) or "未知"
+            buyer_display = self._truncate_notification_field(order.get("buyer_nick"), 64) or self._truncate_notification_field(order.get("buyer_id"), 64) or "未知"
+            amount_display = self._truncate_notification_field(order.get("amount"), 32) or "未知"
+            status_display = self._truncate_notification_field(order.get("order_status"), 32) or "unknown"
+            summary_lines.extend([
+                f"商品ID: {item_id}",
+                f"买家: {buyer_display}",
+                f"金额: {amount_display}",
+                f"状态: {status_display}",
+                f"时间: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            ])
+            notify_message = "\n".join(summary_lines)
+
+            marked = db_manager.create_order_auto_message_record(
+                cookie_id=self.cookie_id,
+                order_id=order_id,
+                message_type=self._order_created_notify_message_type,
+                user_id=self.user_id,
+                message_text=notify_message,
+                source_msg_id=source_msg_id,
+            )
+            if not marked:
+                return
+            await self._send_event_notification(
+                "order_created",
+                notify_message,
+                dedupe_key=order_id,
+                cooldown_seconds=30,
+            )
+        except Exception as e:
+            logger.debug(f"【{self.cookie_id}】新订单通知发送失败: {self._safe_str(e)}")
+
+    async def _notify_proxy_info_captured(self, *, order_id: str, item_id: str, buyer_id: str, buyer_nick: str,
+                                          raw_text: str, parsed: Dict[str, str], msg_id: str) -> None:
+        """发送代拍信息采集通知（事件开关控制）。"""
+        try:
+            if not self._is_notification_event_enabled("proxy_info_captured", True):
+                return
+
+            summary_lines = [
+                "代拍信息采集通知",
+                f"账号: {self.cookie_id}",
+                f"订单ID: {order_id or '未知'}",
+                f"商品ID: {self._truncate_notification_field(item_id, 64) or '未知'}",
+                f"买家: {self._truncate_notification_field(buyer_nick, 64) or self._truncate_notification_field(buyer_id, 64) or '未知'}",
+            ]
+
+            parsed_account = self._truncate_notification_field((parsed or {}).get("account"), 64)
+            parsed_server = self._truncate_notification_field((parsed or {}).get("server"), 64)
+            parsed_role = self._truncate_notification_field((parsed or {}).get("role"), 64)
+            parsed_contact = self._truncate_notification_field((parsed or {}).get("contact"), 64)
+            parsed_remark = self._truncate_notification_field((parsed or {}).get("remark"), 120)
+            if parsed_account:
+                summary_lines.append(f"账号信息: {parsed_account}")
+            if parsed_server:
+                summary_lines.append(f"区服: {parsed_server}")
+            if parsed_role:
+                summary_lines.append(f"角色: {parsed_role}")
+            if parsed_contact:
+                summary_lines.append(f"联系方式: {parsed_contact}")
+            if parsed_remark:
+                summary_lines.append(f"备注: {parsed_remark}")
+            summary_lines.append(f"原文: {self._truncate_notification_field(raw_text, 180) or '空'}")
+            summary_lines.append(f"时间: {time.strftime('%Y-%m-%d %H:%M:%S')}")
+
+            await self._send_event_notification(
+                "proxy_info_captured",
+                "\n".join(summary_lines),
+                dedupe_key=f"{order_id or 'unknown'}::{msg_id or ''}",
+                cooldown_seconds=10,
+            )
+        except Exception as e:
+            logger.debug(f"【{self.cookie_id}】代拍信息通知发送失败: {self._safe_str(e)}")
+
+    @staticmethod
+    def _parse_user_setting_bool(raw_value: Any, default: bool = False) -> bool:
+        text = str(raw_value or "").strip().lower()
+        if not text:
+            return bool(default)
+        if text in {"1", "true", "yes", "on", "y", "enable", "enabled"}:
+            return True
+        if text in {"0", "false", "no", "off", "n", "disable", "disabled"}:
+            return False
+        return bool(default)
+
+    def _get_pending_ship_auto_message_settings(self) -> Dict[str, Any]:
+        enabled = False
+        template = str(self._pending_ship_auto_message_default_template or "").strip()
+        try:
+            user_id = self.user_id
+            if not user_id:
+                cookie_info = db_manager.get_cookie_details(self.cookie_id) or {}
+                user_id = cookie_info.get("user_id")
+
+            if user_id:
+                enabled_setting = db_manager.get_user_setting(int(user_id), self._pending_ship_auto_message_enabled_key)
+                if enabled_setting:
+                    enabled = self._parse_user_setting_bool(enabled_setting.get("value"), False)
+
+                template_setting = db_manager.get_user_setting(int(user_id), self._pending_ship_auto_message_template_key)
+                if template_setting and template_setting.get("value") is not None:
+                    configured_template = str(template_setting.get("value") or "").strip()
+                    if configured_template:
+                        template = configured_template
+        except Exception as e:
+            logger.debug(f"【{self.cookie_id}】读取待发货自动消息配置失败: {self._safe_str(e)}")
+
+        if len(template) > 500:
+            template = template[:500]
+        return {
+            "enabled": bool(enabled),
+            "template": template,
+        }
+
+    def _get_proxy_capture_auto_message_settings(self) -> Dict[str, Any]:
+        enabled = False
+        template = str(self._proxy_capture_auto_message_default_template or "").strip()
+        try:
+            user_id = self.user_id
+            if not user_id:
+                cookie_info = db_manager.get_cookie_details(self.cookie_id) or {}
+                user_id = cookie_info.get("user_id")
+
+            if user_id:
+                enabled_setting = db_manager.get_user_setting(int(user_id), self._proxy_capture_auto_message_enabled_key)
+                if enabled_setting:
+                    enabled = self._parse_user_setting_bool(enabled_setting.get("value"), False)
+
+                template_setting = db_manager.get_user_setting(int(user_id), self._proxy_capture_auto_message_template_key)
+                if template_setting and template_setting.get("value") is not None:
+                    configured_template = str(template_setting.get("value") or "").strip()
+                    if configured_template:
+                        template = configured_template
+        except Exception as e:
+            logger.debug(f"【{self.cookie_id}】读取代拍采集自动回执配置失败: {self._safe_str(e)}")
+
+        if len(template) > 500:
+            template = template[:500]
+        return {
+            "enabled": bool(enabled),
+            "template": template,
+        }
+
+    @staticmethod
+    def _render_pending_ship_auto_message(template: str, context: Dict[str, Any]) -> str:
+        text = str(template or "").strip()
+        if not text:
+            return ""
+        safe_context: Dict[str, str] = {}
+        for key, value in (context or {}).items():
+            safe_context[str(key)] = str(value or "").strip()
+        for key, value in safe_context.items():
+            text = text.replace(f"{{{key}}}", value)
+        return text.strip()
+
+    async def _maybe_send_pending_ship_auto_message(self, *, websocket, order_id: str, order_status_signal: str,
+                                                    is_system_message: bool, send_user_id: str, send_user_name: str,
+                                                    chat_id: str, item_id: str, msg_id: str) -> None:
+        try:
+            if not is_system_message or str(order_status_signal or "").strip() != "pending_ship":
+                return
+
+            resolved_order_id = str(order_id or "").strip()
+            if not resolved_order_id:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 待发货自动消息跳过: order_id为空")
+                return
+
+            settings = self._get_pending_ship_auto_message_settings()
+            if not settings.get("enabled"):
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 待发货自动消息跳过: 功能未启用")
+                return
+
+            template = str(settings.get("template") or "").strip()
+            if not template:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 待发货自动消息跳过: 消息模板为空")
+                return
+
+            order = db_manager.get_order_by_id(resolved_order_id) or {}
+            if not order:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 待发货自动消息跳过: 订单不存在 order_id={resolved_order_id}")
+                return
+            if str(order.get("cookie_id") or "").strip() != str(self.cookie_id):
+                logger.debug(
+                    f"【{self.cookie_id}】[{msg_id}] 待发货自动消息跳过: 订单cookie归属不匹配 "
+                    f"order_cookie={order.get('cookie_id')} current={self.cookie_id}"
+                )
+                return
+
+            normalized_status = db_manager._normalize_order_status(order.get("order_status")) or ""
+            if normalized_status != "pending_ship":
+                logger.debug(
+                    f"【{self.cookie_id}】[{msg_id}] 待发货自动消息跳过: 订单状态非待发货 status={normalized_status}"
+                )
+                return
+
+            buyer_id = str(order.get("buyer_id") or "").strip()
+            if not buyer_id:
+                candidate_send_user_id = str(send_user_id or "").strip()
+                if candidate_send_user_id and candidate_send_user_id != str(self.myid or ""):
+                    buyer_id = candidate_send_user_id
+            if not buyer_id:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 待发货自动消息跳过: buyer_id为空")
+                return
+
+            order_item_id = str(order.get("item_id") or "").strip()
+            resolved_item_id = str(item_id or "").strip() or order_item_id
+            buyer_nick = str(order.get("buyer_nick") or "").strip() or str(send_user_name or "").strip()
+            status_text = "待发货"
+            context = {
+                "order_id": resolved_order_id,
+                "item_id": resolved_item_id,
+                "buyer_id": buyer_id,
+                "buyer_nick": buyer_nick,
+                "status": status_text,
+            }
+            message_text = self._render_pending_ship_auto_message(template, context)
+            if not message_text:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 待发货自动消息跳过: 渲染后消息为空")
+                return
+
+            cid = str(chat_id or "").strip()
+            if not cid:
+                order_sid = str(order.get("sid") or "").strip()
+                if order_sid:
+                    cid = order_sid.replace("@goofish", "")
+            if not cid:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 待发货自动消息跳过: chat_id/sid为空")
+                return
+
+            reserved = db_manager.create_order_auto_message_record(
+                cookie_id=self.cookie_id,
+                order_id=resolved_order_id,
+                message_type=self._pending_ship_auto_message_type,
+                user_id=self.user_id,
+                message_text=message_text,
+                source_msg_id=msg_id,
+            )
+            if not reserved:
+                logger.debug(
+                    f"【{self.cookie_id}】[{msg_id}] 待发货自动消息跳过: 订单已发送过 "
+                    f"order_id={resolved_order_id}, type={self._pending_ship_auto_message_type}"
+                )
+                return
+
+            try:
+                if websocket:
+                    await self.send_msg(websocket, cid, buyer_id, message_text)
+                else:
+                    await self.send_msg_once(buyer_id, resolved_item_id, message_text)
+                logger.info(
+                    f"【{self.cookie_id}】[{msg_id}] 待发货自动消息已发送: order_id={resolved_order_id}, buyer_id={buyer_id}"
+                )
+            except Exception as send_e:
+                db_manager.delete_order_auto_message_record(
+                    cookie_id=self.cookie_id,
+                    order_id=resolved_order_id,
+                    message_type=self._pending_ship_auto_message_type,
+                )
+                logger.error(
+                    f"【{self.cookie_id}】[{msg_id}] 待发货自动消息发送失败: order_id={resolved_order_id}, error={self._safe_str(send_e)}"
+                )
+        except Exception as e:
+            logger.error(
+                f"【{self.cookie_id}】[{msg_id}] 待发货自动消息异常: order_id={order_id}, error={self._safe_str(e)}"
+            )
+
+    async def _maybe_send_proxy_capture_auto_message(self, *, websocket, order: Optional[Dict[str, Any]],
+                                                     order_id: str, item_id: str, buyer_id: str, buyer_nick: str,
+                                                     chat_id: str, msg_id: str, parsed: Optional[Dict[str, Any]] = None,
+                                                     raw_text: str = "") -> None:
+        try:
+            resolved_order_id = str(order_id or "").strip()
+            if not resolved_order_id:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 采集回执跳过: order_id为空")
+                return
+
+            settings = self._get_proxy_capture_auto_message_settings()
+            if not settings.get("enabled"):
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 采集回执跳过: 功能未启用")
+                return
+
+            template = str(settings.get("template") or "").strip()
+            if not template:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 采集回执跳过: 消息模板为空")
+                return
+
+            order_data = order or {}
+            normalized_status = db_manager._normalize_order_status(order_data.get("order_status")) or "pending_ship"
+            status_text = "待发货" if normalized_status == "pending_ship" else normalized_status
+
+            resolved_buyer_id = str(buyer_id or "").strip() or str(order_data.get("buyer_id") or "").strip()
+            if not resolved_buyer_id:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 采集回执跳过: buyer_id为空")
+                return
+
+            resolved_item_id = str(item_id or "").strip() or str(order_data.get("item_id") or "").strip()
+            resolved_buyer_nick = str(buyer_nick or "").strip() or str(order_data.get("buyer_nick") or "").strip()
+            parsed_data = parsed or {}
+            context = {
+                "order_id": resolved_order_id,
+                "item_id": resolved_item_id,
+                "buyer_id": resolved_buyer_id,
+                "buyer_nick": resolved_buyer_nick,
+                "status": status_text,
+                "account": str(parsed_data.get("account") or "").strip(),
+                "server": str(parsed_data.get("server") or "").strip(),
+                "role": str(parsed_data.get("role") or "").strip(),
+                "contact": str(parsed_data.get("contact") or "").strip(),
+                "remark": str(parsed_data.get("remark") or "").strip(),
+                "raw_text": str(raw_text or "").strip(),
+            }
+            message_text = self._render_pending_ship_auto_message(template, context)
+            if not message_text:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 采集回执跳过: 渲染后消息为空")
+                return
+
+            cid = str(chat_id or "").strip()
+            if not cid:
+                order_sid = str(order_data.get("sid") or "").strip()
+                if order_sid:
+                    cid = order_sid.replace("@goofish", "")
+
+            use_websocket = bool(websocket and cid)
+            if not use_websocket and not resolved_item_id:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 采集回执跳过: 缺少item_id且无法复用chat_id")
+                return
+
+            reserved = db_manager.create_order_auto_message_record(
+                cookie_id=self.cookie_id,
+                order_id=resolved_order_id,
+                message_type=self._proxy_capture_auto_message_type,
+                user_id=self.user_id,
+                message_text=message_text,
+                source_msg_id=msg_id,
+            )
+            if not reserved:
+                logger.debug(
+                    f"【{self.cookie_id}】[{msg_id}] 采集回执跳过: 订单已发送过 "
+                    f"order_id={resolved_order_id}, type={self._proxy_capture_auto_message_type}"
+                )
+                return
+
+            try:
+                if use_websocket:
+                    await self.send_msg(websocket, cid, resolved_buyer_id, message_text)
+                else:
+                    await self.send_msg_once(resolved_buyer_id, resolved_item_id, message_text)
+                logger.info(
+                    f"【{self.cookie_id}】[{msg_id}] 采集回执已发送: order_id={resolved_order_id}, buyer_id={resolved_buyer_id}"
+                )
+            except Exception as send_e:
+                db_manager.delete_order_auto_message_record(
+                    cookie_id=self.cookie_id,
+                    order_id=resolved_order_id,
+                    message_type=self._proxy_capture_auto_message_type,
+                )
+                logger.error(
+                    f"【{self.cookie_id}】[{msg_id}] 采集回执发送失败: order_id={resolved_order_id}, error={self._safe_str(send_e)}"
+                )
+        except Exception as e:
+            logger.error(
+                f"【{self.cookie_id}】[{msg_id}] 采集回执处理异常: order_id={order_id}, error={self._safe_str(e)}"
+            )
+
+    @staticmethod
+    def _contains_proxy_info_keyword(message_text: str, keywords: Optional[List[str]] = None) -> bool:
+        text = str(message_text or "").strip().lower()
+        if not text:
+            return False
+        effective_keywords = keywords or []
+        return any(str(keyword or "").strip().lower() in text for keyword in effective_keywords if str(keyword or "").strip())
+
+    @staticmethod
+    def _extract_proxy_info_fields(message_text: str) -> Dict[str, str]:
+        text = str(message_text or "").strip()
+        if not text:
+            return {}
+
+        normalized_text = (
+            text
+            .replace("：", ":")
+            .replace("＝", "=")
+            .replace("，", ",")
+            .replace("；", ";")
+            .replace("\t", " ")
+        )
+        normalized_text = re.sub(r"[ ]{2,}", " ", normalized_text)
+
+        def _pick(patterns: List[str]) -> str:
+            for pattern in patterns:
+                match = re.search(pattern, normalized_text, re.IGNORECASE)
+                if match:
+                    value = str(match.group(1) or "").strip(" \t\r\n,，;；")
+                    if value:
+                        return value[:128]
+            return ""
+
+        def _pick_contact() -> str:
+            picked = _pick([
+                r"(?:联系方式|联系|微信|vx号|vx|qq|手机号|电话)\s*[:=]?\s*([A-Za-z0-9_\-\u4e00-\u9fff]{5,64})",
+                r"(?:v|vx|wx)\s*[:=]?\s*([A-Za-z0-9_\-]{5,64})",
+                r"\b(1[3-9]\d{9})\b",
+                r"\b([1-9]\d{4,11})\b",
+            ])
+            if picked:
+                return picked
+
+            # 兜底：从整段里抓典型微信/QQ样式
+            fallback = re.search(r"(?:vx|wx|v|qq)\s*[:=]?\s*([A-Za-z0-9_\-]{5,64})", normalized_text, re.IGNORECASE)
+            if fallback:
+                return str(fallback.group(1) or "").strip()[:64]
+            return ""
+
+        return {
+            "account": _pick([
+                r"(?:代拍账号|充值账号|收货账号|账号|帐号)\s*[:=]?\s*([^\n\r,;]+)",
+            ]),
+            "server": _pick([
+                r"(?:区服|服务器|服务区|大区)\s*[:=]?\s*([^\n\r,;]+)",
+            ]),
+            "role": _pick([
+                r"(?:角色名|角色|游戏名|昵称)\s*[:=]?\s*([^\n\r,;]+)",
+            ]),
+            "contact": _pick_contact(),
+            "remark": _pick([
+                r"(?:备注|补充|说明)\s*[:=]?\s*([^\n\r]+)",
+            ]),
+        }
+
+    async def _maybe_capture_paid_proxy_info(self, *, order_id: str, item_id: str, send_user_id: str,
+                                             send_user_name: str, send_message: str, chat_id: str, msg_id: str,
+                                             is_system_message: bool, message_content_type: int = 1,
+                                             websocket=None) -> None:
+        """仅在待发货阶段采集买家代拍信息。"""
+        try:
+            if not send_message:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 代拍采集跳过: 消息内容为空")
+                return
+            if is_system_message:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 代拍采集跳过: 系统消息")
+                return
+            if not str(send_user_id or "").strip():
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 代拍采集跳过: send_user_id为空")
+                return
+            try:
+                normalized_content_type = int(message_content_type)
+            except Exception:
+                normalized_content_type = 0
+            if normalized_content_type != 1:
+                logger.debug(
+                    f"【{self.cookie_id}】[{msg_id}] 代拍采集跳过: contentType={normalized_content_type} 非文本"
+                )
+                return
+            if str(send_user_id or "") == str(self.myid or ""):
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 代拍采集跳过: 卖家自身消息")
+                return
+
+            clean_text = str(send_message).strip()
+            if not clean_text:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 代拍采集跳过: 清洗后消息为空")
+                return
+
+            effective_keywords = self._get_proxy_capture_keywords()
+            if not effective_keywords:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 代拍采集跳过: 未配置采集关键词")
+                return
+            if not self._contains_proxy_info_keyword(clean_text, effective_keywords):
+                logger.debug(
+                    f"【{self.cookie_id}】[{msg_id}] 代拍采集跳过: 未命中关键词，当前关键词数={len(effective_keywords)}"
+                )
+                return
+
+            resolved_order_id = str(order_id or "").strip()
+            if not resolved_order_id:
+                matched_order = self._resolve_strict_proxy_capture_order(
+                    chat_id=chat_id,
+                    buyer_id=send_user_id,
+                    item_id=item_id,
+                    msg_id=msg_id,
+                    minutes=720,
+                )
+                if matched_order:
+                    resolved_order_id = str(matched_order.get("order_id") or "").strip()
+
+            if not resolved_order_id:
+                logger.debug(
+                    f"【{self.cookie_id}】[{msg_id}] 代拍采集跳过: 未找到可关联订单 "
+                    f"(buyer_id={send_user_id}, sid={chat_id}, item_id={item_id})"
+                )
+                return
+
+            order = db_manager.get_order_by_id(resolved_order_id) or {}
+            if not order:
+                logger.debug(f"【{self.cookie_id}】[{msg_id}] 代拍采集跳过: 订单不存在 order_id={resolved_order_id}")
+                return
+            if str(order.get("cookie_id") or "") != str(self.cookie_id):
+                logger.debug(
+                    f"【{self.cookie_id}】[{msg_id}] 代拍采集跳过: 订单cookie归属不匹配 "
+                    f"order_cookie={order.get('cookie_id')} current={self.cookie_id}"
+                )
+                return
+
+            normalized_status = db_manager._normalize_order_status(order.get("order_status")) or ""
+            if normalized_status != "pending_ship":
+                logger.debug(
+                    f"【{self.cookie_id}】[{msg_id}] 代拍采集跳过: 订单状态非待发货 status={normalized_status}"
+                )
+                return
+
+            parsed = self._extract_proxy_info_fields(clean_text)
+            fingerprint_source = "|".join([
+                str(self.cookie_id or ""),
+                str(resolved_order_id or ""),
+                str(chat_id or ""),
+                str(msg_id or ""),
+                str(send_user_id or ""),
+                clean_text,
+            ])
+            fingerprint = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
+
+            cookie_info = db_manager.get_cookie_details(self.cookie_id) or {}
+            user_id = cookie_info.get("user_id")
+            inserted = db_manager.create_order_proxy_info(
+                user_id=user_id,
+                cookie_id=self.cookie_id,
+                order_id=resolved_order_id,
+                item_id=item_id or order.get("item_id"),
+                buyer_id=send_user_id or order.get("buyer_id"),
+                buyer_nick=send_user_name or order.get("buyer_nick"),
+                chat_id=chat_id,
+                source_msg_id=msg_id,
+                order_status=normalized_status,
+                raw_text=clean_text,
+                keyword_hit=True,
+                parsed_account=parsed.get("account") or None,
+                parsed_server=parsed.get("server") or None,
+                parsed_role=parsed.get("role") or None,
+                parsed_contact=parsed.get("contact") or None,
+                parsed_remark=parsed.get("remark") or None,
+                fingerprint=fingerprint,
+            )
+
+            if inserted:
+                logger.info(
+                    f"【{self.cookie_id}】[{msg_id}] 已采集代拍信息: order_id={resolved_order_id}, buyer_id={send_user_id}"
+                )
+                try:
+                    from order_event_hub import publish_order_update_event
+                    publish_order_update_event(resolved_order_id, source='proxy_info_capture')
+                except Exception as publish_e:
+                    logger.debug(
+                        f"【{self.cookie_id}】[{msg_id}] 发布代拍信息实时事件失败: {self._safe_str(publish_e)}"
+                    )
+                await self._notify_proxy_info_captured(
+                    order_id=resolved_order_id,
+                    item_id=item_id or order.get("item_id"),
+                    buyer_id=send_user_id or order.get("buyer_id"),
+                    buyer_nick=send_user_name or order.get("buyer_nick"),
+                    raw_text=clean_text,
+                    parsed=parsed,
+                    msg_id=msg_id,
+                )
+                await self._maybe_send_proxy_capture_auto_message(
+                    websocket=websocket,
+                    order=order,
+                    order_id=resolved_order_id,
+                    item_id=item_id or order.get("item_id"),
+                    buyer_id=send_user_id or order.get("buyer_id"),
+                    buyer_nick=send_user_name or order.get("buyer_nick"),
+                    chat_id=chat_id,
+                    msg_id=msg_id,
+                    parsed=parsed,
+                    raw_text=clean_text,
+                )
+        except Exception as e:
+            logger.error(
+                f"【{self.cookie_id}】[{msg_id}] 采集代拍信息异常: order_id={order_id}, error={self._safe_str(e)}"
+            )
+
     def _preload_basic_order_info(self, order_id: str, item_id: str = None, buyer_id: str = None,
                                   sid: str = None, buyer_nick: str = None) -> bool:
         """在详情抓取前先落基础订单，避免详情超时导致整单丢失。"""
@@ -1456,6 +2451,32 @@ class XianyuLive:
                     f"【{self.cookie_id}】{action}: order_id={order_id}, item_id={item_id}, "
                     f"buyer_id={buyer_id_to_save}, sid={sid or '-'}"
                 )
+                try:
+                    from order_event_hub import publish_order_update_event
+                    publish_order_update_event(order_id, source='order_preload')
+                except Exception as publish_e:
+                    logger.debug(
+                        f"【{self.cookie_id}】基础订单事件发布失败: order_id={order_id}, error={self._safe_str(publish_e)}"
+                    )
+                if not existing_order:
+                    try:
+                        notify_order = db_manager.get_order_by_id(order_id) or {
+                            "order_id": order_id,
+                            "item_id": item_id,
+                            "buyer_id": buyer_id_to_save,
+                            "buyer_nick": buyer_nick_to_save,
+                            "order_status": "processing",
+                        }
+                        self._create_tracked_task(
+                            self._notify_order_created(
+                                notify_order,
+                                source_msg_id=None,
+                            )
+                        )
+                    except Exception as notify_e:
+                        logger.debug(
+                            f"【{self.cookie_id}】新订单通知调度失败: order_id={order_id}, error={self._safe_str(notify_e)}"
+                        )
             else:
                 logger.warning(f"【{self.cookie_id}】基础订单预入库失败: {order_id}")
             return success
@@ -6281,6 +7302,10 @@ Cookie数量: {cookie_count}
             import aiohttp
             import hashlib
 
+            if not self._is_notification_event_enabled("message_received", True):
+                logger.debug(f"【{self.cookie_id}】消息通知事件未启用，跳过发送")
+                return
+
             # 过滤系统默认消息，不发送通知
             system_messages = [
                 '发来一条消息',
@@ -6912,6 +7937,10 @@ Cookie数量: {cookie_count}
             attachment_path: 附件路径（可选，用于发送截图）
         """
         try:
+            if not self._is_notification_event_enabled("risk_alert", True):
+                logger.debug(f"【{self.cookie_id}】风控/Token通知事件未启用，跳过发送")
+                return
+
             # 检查是否是正常的令牌过期，这种情况不需要发送通知
             if self._is_normal_token_expiry(error_message):
                 logger.warning(f"检测到正常的令牌过期，跳过通知: {error_message}")
@@ -7165,6 +8194,10 @@ Cookie数量: {cookie_count}
         """发送自动发货失败通知"""
         try:
             from db_manager import db_manager
+
+            if not self._is_notification_event_enabled("delivery_result", True):
+                logger.debug(f"【{self.cookie_id}】发货结果通知事件未启用，跳过发送")
+                return
 
             # 获取当前账号的通知配置
             notifications = db_manager.get_account_notifications(self.cookie_id)
@@ -10891,6 +11924,7 @@ Cookie数量: {cookie_count}
         
         async with self.processed_message_ids_lock:
             current_time = time.time()
+            repeat_window = self.message_expire_time
             
             # 检查消息是否已处理且未过期
             if message_id in self.processed_message_ids:
@@ -10898,8 +11932,8 @@ Cookie数量: {cookie_count}
                 time_elapsed = current_time - last_process_time
                 
                 # 如果消息处理时间未超过1小时，跳过
-                if time_elapsed < self.message_expire_time:
-                    remaining_time = int(self.message_expire_time - time_elapsed)
+                if time_elapsed < repeat_window:
+                    remaining_time = int(repeat_window - time_elapsed)
                     logger.warning(f"【{self.cookie_id}】消息ID {message_id[:50]}... 已处理过，距离可重复回复还需 {remaining_time} 秒")
                     return
                 else:
@@ -10914,7 +11948,7 @@ Cookie数量: {cookie_count}
                 # 清理超过1小时的旧记录
                 expired_ids = [
                     msg_id for msg_id, timestamp in self.processed_message_ids.items()
-                    if current_time - timestamp > self.message_expire_time
+                    if current_time - timestamp > repeat_window
                 ]
                 
                 for msg_id in expired_ids:
@@ -11586,6 +12620,19 @@ Cookie数量: {cookie_count}
             else:
                 logger.info(f"[{msg_time}] 【收到】用户: {send_user_name} (ID: {send_user_id}), 商品({item_id}): {send_message}")
 
+                await self._maybe_capture_paid_proxy_info(
+                    order_id=order_id,
+                    item_id=item_id,
+                    send_user_id=send_user_id,
+                    send_user_name=send_user_name,
+                    send_message=send_message,
+                    chat_id=chat_id,
+                    msg_id=msg_id,
+                    is_system_message=is_system_message,
+                    message_content_type=content_type,
+                    websocket=websocket,
+                )
+
                 # 【优先处理】检查是否正在等待亦凡卡劵账号输入
                 async with self.yifan_account_lock:
                     if chat_id in self.yifan_account_waiting:
@@ -11853,6 +12900,19 @@ Cookie数量: {cookie_count}
                     )
 
             # 【优先处理】检查系统消息和自动发货触发消息（不受人工接入暂停影响）
+            if order_id:
+                await self._maybe_send_pending_ship_auto_message(
+                    websocket=websocket,
+                    order_id=order_id,
+                    order_status_signal=order_status_signal,
+                    is_system_message=is_system_message,
+                    send_user_id=send_user_id,
+                    send_user_name=send_user_name,
+                    chat_id=chat_id,
+                    item_id=item_id,
+                    msg_id=msg_id,
+                )
+
             fallback_ignore_keywords = [
                 '不想宝贝被砍价',
                 'AI正在帮你回复',
@@ -12496,13 +13556,16 @@ Cookie数量: {cookie_count}
             self._unregister_instance()
             logger.info(f"【{self.cookie_id}】XianyuLive主程序已完全退出")
 
-    async def get_item_list_info(self, page_number=1, page_size=20, retry_count=0):
+    async def get_item_list_info(self, page_number=1, page_size=20, retry_count=0, target_user_id=None, save_to_db=True, verbose_log=True):
         """获取商品信息，自动处理token失效的情况
 
         Args:
             page_number (int): 页码，从1开始
             page_size (int): 每页数量，默认20
             retry_count (int): 重试次数，内部使用
+            target_user_id (str): 目标店铺用户ID，默认使用当前账号self.myid
+            save_to_db (bool): 是否将商品信息写入数据库，默认True
+            verbose_log (bool): 是否输出详细日志，默认True
         """
         if retry_count >= 4:  # 最多重试3次
             logger.error("获取商品信息失败，重试次数过多")
@@ -12535,17 +13598,18 @@ Cookie数量: {cookie_count}
             'groupName': '在售',
             'groupId': '58877261',
             'defaultGroup': True,
-            "userId": self.myid
+            "userId": target_user_id or self.myid
         }
 
         # 始终从最新的cookies中获取_m_h5_tk token（刷新后cookies会被更新）
         token = trans_cookies(self.cookies_str).get('_m_h5_tk', '').split('_')[0] if trans_cookies(self.cookies_str).get('_m_h5_tk') else ''
 
-        logger.warning(f"准备获取商品列表，token: {token}")
-        if token:
-            logger.warning(f"使用cookies中的_m_h5_tk token: {self._mask_secret_value(token, head=6, tail=4)}")
-        else:
-            logger.warning("cookies中没有找到_m_h5_tk token")
+        if verbose_log:
+            logger.warning(f"准备获取商品列表，token: {token}")
+            if token:
+                logger.warning(f"使用cookies中的_m_h5_tk token: {self._mask_secret_value(token, head=6, tail=4)}")
+            else:
+                logger.warning("cookies中没有找到_m_h5_tk token")
 
         # 生成签名
         data_val = json.dumps(data, separators=(',', ':'))
@@ -12575,9 +13639,11 @@ Cookie数量: {cookie_count}
                         self.cookies_str = '; '.join([f"{k}={v}" for k, v in self.cookies.items()])
                         # 更新数据库中的Cookie
                         await self.update_config_cookies()
-                        logger.warning("已更新Cookie到数据库")
+                        if verbose_log:
+                            logger.warning("已更新Cookie到数据库")
 
-                logger.info(f"商品信息获取响应: {res_json}")
+                if verbose_log:
+                    logger.info(f"商品信息获取响应: {res_json}")
 
                 # 检查响应是否成功
                 if res_json.get('ret') and res_json['ret'][0] == 'SUCCESS::调用成功':
@@ -12608,41 +13674,47 @@ Cookie数量: {cookie_count}
                             }
                             items_list.append(item_info)
 
-                    logger.info(f"成功获取到 {len(items_list)} 个商品")
+                    if verbose_log:
+                        logger.info(f"成功获取到 {len(items_list)} 个商品")
 
                     # 打印商品详细信息到控制台
-                    print("\n" + "="*80)
-                    print(f"📦 账号 {self.myid} 的商品列表 (第{page_number}页，{len(items_list)} 个商品)")
-                    print("="*80)
+                    if verbose_log:
+                        print("\n" + "="*80)
+                        print(f"📦 账号 {data.get('userId', self.myid)} 的商品列表 (第{page_number}页，{len(items_list)} 个商品)")
+                        print("="*80)
 
-                    for i, item in enumerate(items_list, 1):
-                        print(f"\n🔸 商品 {i}:")
-                        print(f"   商品ID: {item.get('id', 'N/A')}")
-                        print(f"   商品标题: {item.get('title', 'N/A')}")
-                        print(f"   价格: {item.get('price_text', 'N/A')}")
-                        print(f"   分类ID: {item.get('category_id', 'N/A')}")
-                        print(f"   商品状态: {item.get('item_status', 'N/A')}")
-                        print(f"   拍卖类型: {item.get('auction_type', 'N/A')}")
-                        print(f"   详情链接: {item.get('detail_url', 'N/A')}")
-                        if item.get('pic_info'):
-                            pic_info = item['pic_info']
-                            print(f"   图片信息: {pic_info.get('width', 'N/A')}x{pic_info.get('height', 'N/A')}")
-                            print(f"   图片链接: {pic_info.get('picUrl', 'N/A')}")
-                        print(f"   完整信息: {json.dumps(item, ensure_ascii=False, indent=2)}")
+                        for i, item in enumerate(items_list, 1):
+                            print(f"\n🔸 商品 {i}:")
+                            print(f"   商品ID: {item.get('id', 'N/A')}")
+                            print(f"   商品标题: {item.get('title', 'N/A')}")
+                            print(f"   价格: {item.get('price_text', 'N/A')}")
+                            print(f"   分类ID: {item.get('category_id', 'N/A')}")
+                            print(f"   商品状态: {item.get('item_status', 'N/A')}")
+                            print(f"   拍卖类型: {item.get('auction_type', 'N/A')}")
+                            print(f"   详情链接: {item.get('detail_url', 'N/A')}")
+                            if item.get('pic_info'):
+                                pic_info = item['pic_info']
+                                print(f"   图片信息: {pic_info.get('width', 'N/A')}x{pic_info.get('height', 'N/A')}")
+                                print(f"   图片链接: {pic_info.get('picUrl', 'N/A')}")
+                            print(f"   完整信息: {json.dumps(item, ensure_ascii=False, indent=2)}")
 
-                    print("\n" + "="*80)
-                    print("✅ 商品列表获取完成")
-                    print("="*80)
+                        print("\n" + "="*80)
+                        print("✅ 商品列表获取完成")
+                        print("="*80)
 
                     # 自动保存商品信息到数据库
-                    if items_list:
+                    if save_to_db and items_list:
                         saved_count = await self.save_items_list_to_db(items_list)
-                        logger.info(f"已将 {saved_count} 个商品信息保存到数据库")
+                        if verbose_log:
+                            logger.info(f"已将 {saved_count} 个商品信息保存到数据库")
+                    else:
+                        saved_count = 0
 
                     return {
                         "success": True,
                         "page_number": page_number,
                         "page_size": page_size,
+                        "requested_user_id": data.get('userId', self.myid),
                         "current_count": len(items_list),
                         "items": items_list,
                         "saved_count": saved_count if items_list else 0,
@@ -12654,7 +13726,14 @@ Cookie数量: {cookie_count}
                     if 'FAIL_SYS_TOKEN_EXOIRED' in error_msg or 'token' in error_msg.lower():
                         logger.warning(f"Token失效，准备重试: {error_msg}")
                         await asyncio.sleep(0.5)
-                        return await self.get_item_list_info(page_number, page_size, retry_count + 1)
+                        return await self.get_item_list_info(
+                            page_number,
+                            page_size,
+                            retry_count + 1,
+                            target_user_id=target_user_id,
+                            save_to_db=save_to_db,
+                            verbose_log=verbose_log
+                        )
                     else:
                         logger.error(f"获取商品信息失败: {res_json}")
                         return {"error": f"获取商品信息失败: {error_msg}"}
@@ -12662,7 +13741,140 @@ Cookie数量: {cookie_count}
         except Exception as e:
             logger.error(f"商品信息API请求异常: {self._safe_str(e)}")
             await asyncio.sleep(0.5)
-            return await self.get_item_list_info(page_number, page_size, retry_count + 1)
+            return await self.get_item_list_info(
+                page_number,
+                page_size,
+                retry_count + 1,
+                target_user_id=target_user_id,
+                save_to_db=save_to_db,
+                verbose_log=verbose_log
+            )
+
+    def build_item_view_from_detail_response(self, detail_response: dict, item_id: str = None, fallback_url: str = "") -> Dict[str, Any]:
+        """将商品详情原始响应标准化为前端展示模型。"""
+        detail_data = detail_response.get('data', {}) if isinstance(detail_response, dict) else {}
+        item_id = str(item_id or "")
+
+        def _normalize_text(value: Any) -> str:
+            if value is None:
+                return ""
+            if isinstance(value, (int, float)):
+                return str(value)
+            if isinstance(value, str):
+                return value.strip()
+            if isinstance(value, dict):
+                for key in ("text", "content", "title", "value", "price"):
+                    if key in value:
+                        text_value = _normalize_text(value.get(key))
+                        if text_value:
+                            return text_value
+                return ""
+            if isinstance(value, list):
+                parts = [_normalize_text(v) for v in value]
+                parts = [p for p in parts if p]
+                return " ".join(parts).strip()
+            return str(value).strip()
+
+        def _find_first_by_keys(obj: Any, keys: set) -> Any:
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    if key in keys and _normalize_text(value):
+                        return value
+                for value in obj.values():
+                    found = _find_first_by_keys(value, keys)
+                    if found is not None and _normalize_text(found):
+                        return found
+            elif isinstance(obj, list):
+                for item in obj:
+                    found = _find_first_by_keys(item, keys)
+                    if found is not None and _normalize_text(found):
+                        return found
+            return None
+
+        def _normalize_image_url(url: str) -> str:
+            url = (url or "").strip()
+            if not url:
+                return ""
+            if url.startswith("//"):
+                return f"https:{url}"
+            return url
+
+        def _collect_images(obj: Any, out: List[str]):
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    lower_key = str(key).lower()
+                    if isinstance(value, str):
+                        normalized = _normalize_image_url(value)
+                        if normalized and (
+                            "pic" in lower_key or
+                            "img" in lower_key or
+                            "image" in lower_key or
+                            normalized.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif"))
+                        ):
+                            out.append(normalized)
+                    elif isinstance(value, list):
+                        for item in value:
+                            if isinstance(item, str):
+                                normalized = _normalize_image_url(item)
+                                if normalized:
+                                    out.append(normalized)
+                            else:
+                                _collect_images(item, out)
+                    elif isinstance(value, dict):
+                        _collect_images(value, out)
+            elif isinstance(obj, list):
+                for item in obj:
+                    _collect_images(item, out)
+
+        title = _normalize_text(_find_first_by_keys(detail_data, {"title", "itemTitle", "subject"}))
+        description = _normalize_text(_find_first_by_keys(detail_data, {"desc", "description", "content", "itemDesc"}))
+        price = _normalize_text(
+            _find_first_by_keys(
+                detail_data,
+                {
+                    "price",
+                    "priceText",
+                    "currentPrice",
+                    "displayPrice",
+                    "soldPrice",
+                    "firstPrice",
+                    "priceStr",
+                    "salePrice",
+                    "originPrice",
+                }
+            )
+        )
+        category_id = _normalize_text(
+            _find_first_by_keys(detail_data, {"categoryId", "category_id", "catId", "cat_id", "itemCategory"})
+        )
+
+        item_url = _normalize_text(
+            _find_first_by_keys(detail_data, {"shareUrl", "itemUrl", "detailUrl", "targetUrl"})
+        )
+        if not item_url or not item_url.startswith(("http://", "https://")):
+            item_url = fallback_url or (f"https://www.goofish.com/item?id={item_id}" if item_id else "")
+        item_url = _normalize_image_url(item_url)
+
+        images: List[str] = []
+        _collect_images(detail_data, images)
+        unique_images: List[str] = []
+        for img in images:
+            if img and img not in unique_images:
+                unique_images.append(img)
+
+        if not title:
+            title = f"商品 {item_id}" if item_id else "未知商品"
+
+        return {
+            "item_id": item_id,
+            "category_id": category_id,
+            "title": title,
+            "description": description,
+            "price": price,
+            "images": unique_images,
+            "main_image": unique_images[0] if unique_images else "",
+            "item_url": item_url
+        }
 
     async def get_all_items(self, page_size=20, max_pages=None):
         """获取所有商品信息（自动分页）
@@ -12905,3 +14117,4 @@ if __name__ == '__main__':
     cookies_str = os.getenv('COOKIES_STR')
     xianyuLive = XianyuLive(cookies_str)
     asyncio.run(xianyuLive.main())
+

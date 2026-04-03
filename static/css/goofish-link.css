@@ -1,0 +1,128 @@
+.goofish-link-meta {
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border-color);
+  border-radius: 0.5rem;
+  background: rgba(13, 110, 253, 0.04);
+  font-size: 0.95rem;
+}
+
+.goofish-link-item-card {
+  border: 1px solid var(--border-color);
+  border-radius: 0.75rem;
+  overflow: hidden;
+  background: var(--card-bg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.06);
+}
+
+.goofish-link-item-image-wrap {
+  width: 100%;
+  max-height: 380px;
+  overflow: hidden;
+  background: #f4f6f8;
+  text-align: center;
+}
+
+.goofish-link-item-image-wrap img {
+  width: 100%;
+  height: auto;
+  max-height: 380px;
+  object-fit: cover;
+}
+
+.goofish-link-item-body {
+  padding: 1rem;
+}
+
+.goofish-link-item-price {
+  color: #e55039;
+  font-size: 1.35rem;
+  font-weight: 700;
+}
+
+.goofish-link-shop-card {
+  border: 1px solid var(--border-color);
+  border-radius: 0.75rem;
+  overflow: hidden;
+  height: 100%;
+  background: var(--card-bg);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.goofish-link-shop-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.08);
+}
+
+.goofish-link-shop-image {
+  width: 100%;
+  height: 180px;
+  object-fit: cover;
+  background: #f4f6f8;
+}
+
+.goofish-link-shop-body {
+  padding: 0.85rem 0.9rem;
+}
+
+.goofish-link-shop-title {
+  font-size: 0.95rem;
+  min-height: 2.9em;
+  line-height: 1.45;
+  margin-bottom: 0.4rem;
+}
+
+.goofish-link-shop-price {
+  color: #e55039;
+  font-weight: 700;
+  margin-bottom: 0.7rem;
+}
+
+.goofish-replicate-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.goofish-replicate-log-table {
+  width: 100%;
+  font-size: 0.875rem;
+}
+
+.goofish-replicate-log-table th,
+.goofish-replicate-log-table td {
+  padding: 0.45rem 0.4rem;
+  border-bottom: 1px solid var(--border-color);
+  vertical-align: top;
+}
+
+.goofish-replicate-log-status {
+  white-space: nowrap;
+}
+
+.goofish-link-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+}
+
+.goofish-recent-shop-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.goofish-recent-shop-btn {
+  max-width: 100%;
+  text-align: left;
+}
+
+@media (max-width: 768px) {
+  .goofish-link-item-image-wrap {
+    max-height: 260px;
+  }
+
+  .goofish-link-item-image-wrap img {
+    max-height: 260px;
+  }
+}

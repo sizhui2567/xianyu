@@ -161,6 +161,13 @@
 
 .content-body {
   padding: 2rem;
+  min-height: calc(100vh - 170px);
+}
+
+.table-empty-hint td {
+  background: rgba(148, 163, 184, 0.06);
+  border: 1px dashed rgba(148, 163, 184, 0.35);
+  border-radius: 10px;
 }
 
 /* 响应式设计 */

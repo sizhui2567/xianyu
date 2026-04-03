@@ -786,7 +786,7 @@ class XianyuSearcher:
                     'error': 'Playwright 不可用，无法获取真实数据'
                 }
 
-            logger.info(f"使用 Playwright 搜索闲鱼商品: 关键词='{keyword}', 页码={page}, 每页={page_size}")
+            logger.info(f"使用 Playwright 搜索闲鱼商品(模式: goofish首页搜索框): 关键词='{keyword}', 页码={page}, 每页={page_size}")
 
             await self.init_browser()
 
@@ -911,7 +911,7 @@ class XianyuSearcher:
                     'items': data_list,
                     'total': total_count,
                     'is_real_data': True,
-                    'source': 'playwright'
+                    'source': 'goofish_home_searchbox_playwright'
                 }
 
             finally:
@@ -1182,7 +1182,7 @@ class XianyuSearcher:
                     'error': 'Playwright 不可用，无法获取真实数据'
                 }
 
-            logger.info(f"使用 Playwright 搜索多页闲鱼商品: 关键词='{keyword}', 总页数={total_pages}")
+            logger.info(f"使用 Playwright 搜索多页闲鱼商品(模式: goofish首页搜索框): 关键词='{keyword}', 总页数={total_pages}")
 
             # 确保浏览器初始化
             await self.init_browser()
@@ -1431,7 +1431,7 @@ class XianyuSearcher:
                     'items': all_data_list,
                     'total': total_count,
                     'is_real_data': True,
-                    'source': 'playwright'
+                    'source': 'goofish_home_searchbox_playwright'
                 }
 
             finally:
@@ -1630,6 +1630,5 @@ async def search_multiple_pages_xianyu(keyword: str, total_pages: int = 1) -> Di
         'total': 0,
         'error': "未知错误"
     }
-
 
 

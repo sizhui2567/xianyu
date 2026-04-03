@@ -1,18 +1,19 @@
-from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, Request
+from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, Request, Query, Body
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel
-from typing import List, Tuple, Optional, Dict, Any
+from pydantic import BaseModel, Field
+from typing import List, Tuple, Optional, Dict, Any, Literal
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse, parse_qs, urlencode, urlunparse
 import hashlib
 import secrets
 import time
 import json
 import os
 import re
-from datetime import timedelta
+import requests
+from datetime import timedelta, datetime
 import uvicorn
 import pandas as pd
 import io
@@ -25,7 +26,7 @@ from db_manager import db_manager
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine
 from utils.qr_login import qr_login_manager
-from utils.xianyu_utils import trans_cookies
+from utils.xianyu_utils import trans_cookies, generate_sign
 from utils.image_utils import image_manager
 from utils.time_utils import (
     get_local_now,
@@ -57,6 +58,37 @@ TOKEN_EXPIRE_TIME = 24 * 60 * 60  # token过期时间：24小时
 
 # HTTP Bearer认证
 security = HTTPBearer(auto_error=False)
+
+# 临时免登录开关：默认开启（可通过环境变量 AUTO_ADMIN_LOGIN=false 关闭）
+AUTO_ADMIN_LOGIN_DEFAULT = os.getenv('AUTO_ADMIN_LOGIN', 'true')
+
+
+def is_auto_admin_login_enabled() -> bool:
+    value = os.getenv('AUTO_ADMIN_LOGIN', AUTO_ADMIN_LOGIN_DEFAULT)
+    return str(value).strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+def get_auto_admin_user_info() -> Dict[str, Any]:
+    try:
+        user = db_manager.get_user_by_username(ADMIN_USERNAME)
+        if user:
+            return {
+                'user_id': user.get('id', 1),
+                'username': user.get('username', ADMIN_USERNAME),
+                'is_admin': True,
+                'timestamp': time.time(),
+                'auto_login': True
+            }
+    except Exception as exc:
+        logger.warning(f'获取自动登录管理员信息失败，使用兜底身份: {exc}')
+
+    return {
+        'user_id': 1,
+        'username': ADMIN_USERNAME,
+        'is_admin': True,
+        'timestamp': time.time(),
+        'auto_login': True
+    }
 
 # 扫码登录检查锁 - 防止并发处理同一个session
 qr_check_locks = defaultdict(lambda: asyncio.Lock())
@@ -192,6 +224,104 @@ def parse_order_amount_value(raw_amount: Any) -> Optional[float]:
         return float(normalized)
     except (TypeError, ValueError):
         return None
+
+
+PROXY_CAPTURE_DEFAULT_KEYWORDS: List[str] = []
+PROXY_CAPTURE_MAX_KEYWORDS = 100
+PROXY_CAPTURE_KEYWORD_MAX_LEN = 32
+
+NOTIFICATION_EVENT_SETTINGS_KEY_PREFIX = "notification_event_settings:"
+NOTIFICATION_EVENT_DEFAULTS: Dict[str, bool] = {
+    "message_received": True,
+    "order_created": True,
+    "proxy_info_captured": True,
+    "delivery_result": True,
+    "risk_alert": True,
+}
+NOTIFICATION_EVENT_LABELS: Dict[str, str] = {
+    "message_received": "消息通知",
+    "order_created": "下单通知",
+    "proxy_info_captured": "代拍信息采集通知",
+    "delivery_result": "发货结果通知",
+    "risk_alert": "风控/Token通知",
+}
+
+
+def normalize_proxy_capture_keywords(raw_value: Any) -> List[str]:
+    values: List[str] = []
+    if raw_value is None:
+        return values
+
+    if isinstance(raw_value, (list, tuple, set)):
+        values = [str(v or "").strip() for v in raw_value]
+    else:
+        text = str(raw_value or "").strip()
+        if not text:
+            return values
+        parsed = None
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                parsed = json.loads(text)
+            except Exception:
+                parsed = None
+        if isinstance(parsed, list):
+            values = [str(v or "").strip() for v in parsed]
+        else:
+            values = [part.strip() for part in re.split(r"[\n\r,，;；|]+", text)]
+
+    normalized: List[str] = []
+    for keyword in values:
+        if not keyword:
+            continue
+        clipped = keyword[:PROXY_CAPTURE_KEYWORD_MAX_LEN]
+        if clipped not in normalized:
+            normalized.append(clipped)
+        if len(normalized) >= PROXY_CAPTURE_MAX_KEYWORDS:
+            break
+    return normalized
+
+
+def build_notification_event_settings_key(cookie_id: str) -> str:
+    return f"{NOTIFICATION_EVENT_SETTINGS_KEY_PREFIX}{str(cookie_id or '').strip()}"
+
+
+def parse_bool_like(raw_value: Any, default: bool = False) -> bool:
+    if isinstance(raw_value, bool):
+        return raw_value
+    if raw_value is None:
+        return bool(default)
+    text = str(raw_value).strip().lower()
+    if not text:
+        return bool(default)
+    if text in {"1", "true", "yes", "on", "y", "enable", "enabled"}:
+        return True
+    if text in {"0", "false", "no", "off", "n", "disable", "disabled"}:
+        return False
+    return bool(default)
+
+
+def normalize_notification_event_settings(raw_value: Any) -> Dict[str, bool]:
+    normalized = dict(NOTIFICATION_EVENT_DEFAULTS)
+    if raw_value is None:
+        return normalized
+
+    parsed: Any = raw_value
+    if isinstance(raw_value, str):
+        text = raw_value.strip()
+        if not text:
+            return normalized
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return normalized
+
+    if not isinstance(parsed, dict):
+        return normalized
+
+    for key, default_value in NOTIFICATION_EVENT_DEFAULTS.items():
+        if key in parsed:
+            normalized[key] = parse_bool_like(parsed.get(key), default_value)
+    return normalized
 
 
 def format_sse_event(event_name: str, data: Dict[str, Any]) -> str:
@@ -503,6 +633,11 @@ def get_ip_failure_count(client_ip: str) -> int:
 password_login_sessions = {}  # {session_id: {'account_id': str, 'account': str, 'show_browser': bool, 'status': str, 'verification_url': str, 'qr_code_url': str, 'slider_instance': object, 'task': asyncio.Task, 'timestamp': float}}
 password_login_locks = defaultdict(lambda: asyncio.Lock())
 
+# 闲鱼复刻发布会话管理
+goofish_replicate_sessions: Dict[str, Dict[str, Any]] = {}
+goofish_replicate_active_users: Dict[int, str] = {}
+goofish_replicate_lock = asyncio.Lock()
+
 # 不再需要单独的密码初始化，由数据库初始化时处理
 
 
@@ -632,19 +767,20 @@ def generate_token() -> str:
 
 def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Optional[Dict[str, Any]]:
     """验证token并返回用户信息"""
+    auto_login = is_auto_admin_login_enabled()
     if not credentials:
-        return None
+        return get_auto_admin_user_info() if auto_login else None
 
     token = credentials.credentials
     if token not in SESSION_TOKENS:
-        return None
+        return get_auto_admin_user_info() if auto_login else None
 
     token_data = SESSION_TOKENS[token]
 
     # 检查token是否过期
     if time.time() - token_data['timestamp'] > TOKEN_EXPIRE_TIME:
         del SESSION_TOKENS[token]
-        return None
+        return get_auto_admin_user_info() if auto_login else None
 
     return token_data
 
@@ -883,6 +1019,9 @@ async def health_check():
 # 重定向根路径到登录页面
 @app.get('/', response_class=HTMLResponse)
 async def root():
+    if is_auto_admin_login_enabled():
+        return RedirectResponse(url='/admin', status_code=307)
+
     login_path = os.path.join(static_dir, 'login.html')
     if os.path.exists(login_path):
         with open(login_path, 'r', encoding='utf-8') as f:
@@ -954,12 +1093,23 @@ async def check_captcha_required(request: Request):
 # 登录页面路由
 @app.get('/login.html', response_class=HTMLResponse)
 async def login_page():
+    if is_auto_admin_login_enabled():
+        return RedirectResponse(url='/admin', status_code=307)
+
     login_path = os.path.join(static_dir, 'login.html')
     if os.path.exists(login_path):
         with open(login_path, 'r', encoding='utf-8') as f:
             return HTMLResponse(f.read())
     else:
         return HTMLResponse('<h3>Login page not found</h3>')
+
+
+@app.get('/login')
+async def login_alias():
+    # 兼容旧入口
+    if is_auto_admin_login_enabled():
+        return RedirectResponse(url='/admin', status_code=307)
+    return RedirectResponse(url='/login.html', status_code=307)
 
 
 # 注册页面路由
@@ -2471,7 +2621,16 @@ def _update_session_risk_log(session_id: str, status: str, processing_result: st
     except Exception as e:
         logger.error(f"更新风控日志状态失败: {e}")
 
-async def _execute_password_login(session_id: str, account_id: str, account: str, password: str, show_browser: bool, user_id: int, current_user: Dict[str, Any]):
+async def _execute_password_login(
+    session_id: str,
+    account_id: str,
+    account: str,
+    password: str,
+    show_browser: bool,
+    slider_mode: str,
+    user_id: int,
+    current_user: Dict[str, Any]
+):
     """后台执行账号密码登录任务"""
     try:
         log_with_user('info', f"开始执行账号密码登录任务: {session_id}, 账号: {account_id}", current_user)
@@ -2644,6 +2803,7 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
                     account=account,
                     password=password,
                     show_browser=show_browser,
+                    slider_mode=slider_mode,
                     notification_callback=notification_callback
                 )
                 
@@ -2883,6 +3043,9 @@ async def password_login(
         # 检查前端是否明确指定了 show_browser 参数
         show_browser_specified = 'show_browser' in request
         show_browser = request.get('show_browser', False)
+        slider_mode = str(request.get('slider_mode', 'auto') or 'auto').strip().lower()
+        if slider_mode not in {'auto', 'manual'}:
+            slider_mode = 'auto'
         refresh_mode = request.get('refresh_mode', False)  # 刷新模式：从数据库读取账密
         risk_log_id = None
 
@@ -2908,7 +3071,7 @@ async def password_login(
             if not show_browser_specified:
                 show_browser = cookie_info.get('show_browser', False)
 
-            log_with_user('info', f"刷新Cookie模式: {account_id}, 用户名: {account}, show_browser: {show_browser}", current_user)
+            log_with_user('info', f"刷新Cookie模式: {account_id}, 用户名: {account}, show_browser: {show_browser}, slider_mode: {slider_mode}", current_user)
 
             # 记录手动刷新Cookie到风控日志
             try:
@@ -2925,7 +3088,11 @@ async def password_login(
         if not account_id or not account or not password:
             return {'success': False, 'message': '账号ID、登录账号和密码不能为空'}
 
-        log_with_user('info', f"开始账号密码登录: {account_id}, 账号: {account}", current_user)
+        if slider_mode == 'manual' and not show_browser:
+            show_browser = True
+            log_with_user('info', f"手动滑块模式已自动开启可视浏览器: {account_id}", current_user)
+
+        log_with_user('info', f"开始账号密码登录: {account_id}, 账号: {account}, slider_mode: {slider_mode}", current_user)
         
         # 生成会话ID
         import secrets
@@ -2938,6 +3105,7 @@ async def password_login(
             'account_id': account_id,
             'account': account,
             'show_browser': show_browser,
+            'slider_mode': slider_mode,
             'refresh_mode': refresh_mode,  # 保存刷新模式标志
             'risk_control_log_id': risk_log_id if refresh_mode else None,  # 风控日志ID
             'status': 'processing',
@@ -2952,7 +3120,7 @@ async def password_login(
         
         # 启动后台登录任务
         task = asyncio.create_task(_execute_password_login(
-            session_id, account_id, account, password, show_browser, user_id, current_user
+            session_id, account_id, account, password, show_browser, slider_mode, user_id, current_user
         ))
         password_login_sessions[session_id]['task'] = task
         
@@ -4014,6 +4182,95 @@ def delete_message_notification(notification_id: int, current_user: Dict[str, An
 
 
 # ------------------------- 通知模板接口 -------------------------
+
+@app.get('/notification-event-settings')
+def get_all_notification_event_settings(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取当前用户所有账号的通知事件开关配置。"""
+    try:
+        user_id = int(current_user['user_id'])
+        user_cookies = db_manager.get_all_cookies(user_id) or {}
+        settings_map: Dict[str, Dict[str, bool]] = {}
+        for cookie_id in user_cookies.keys():
+            key = build_notification_event_settings_key(cookie_id)
+            setting = db_manager.get_user_setting(user_id, key)
+            settings_map[str(cookie_id)] = normalize_notification_event_settings(
+                setting.get('value') if setting else None
+            )
+
+        return {
+            "success": True,
+            "defaults": NOTIFICATION_EVENT_DEFAULTS,
+            "labels": NOTIFICATION_EVENT_LABELS,
+            "data": settings_map,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取通知事件配置失败: {str(e)}")
+
+
+@app.get('/notification-event-settings/{cid}')
+def get_notification_event_settings(cid: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取指定账号的通知事件开关配置。"""
+    try:
+        user_id = int(current_user['user_id'])
+        user_cookies = db_manager.get_all_cookies(user_id) or {}
+        if cid not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权访问该 Cookie")
+
+        key = build_notification_event_settings_key(cid)
+        setting = db_manager.get_user_setting(user_id, key)
+        normalized = normalize_notification_event_settings(setting.get('value') if setting else None)
+        return {
+            "success": True,
+            "cookie_id": cid,
+            "defaults": NOTIFICATION_EVENT_DEFAULTS,
+            "labels": NOTIFICATION_EVENT_LABELS,
+            "settings": normalized,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取通知事件配置失败: {str(e)}")
+
+
+@app.put('/notification-event-settings/{cid}')
+def update_notification_event_settings(cid: str, payload: Dict[str, Any], current_user: Dict[str, Any] = Depends(get_current_user)):
+    """更新指定账号的通知事件开关配置。"""
+    try:
+        user_id = int(current_user['user_id'])
+        user_cookies = db_manager.get_all_cookies(user_id) or {}
+        if cid not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权操作该 Cookie")
+
+        raw_settings = payload.get('settings') if isinstance(payload, dict) and isinstance(payload.get('settings'), dict) else payload
+        normalized = normalize_notification_event_settings(raw_settings)
+
+        key = build_notification_event_settings_key(cid)
+        saved = db_manager.set_user_setting(
+            user_id=user_id,
+            key=key,
+            value=json.dumps(normalized, ensure_ascii=False),
+            description='账号通知事件开关配置（JSON对象）',
+        )
+        if not saved:
+            raise HTTPException(status_code=500, detail='保存通知事件配置失败')
+
+        try:
+            from XianyuAutoAsync import XianyuLive
+            XianyuLive.invalidate_notification_event_settings_cache(cookie_id=cid, user_id=user_id)
+        except Exception:
+            pass
+
+        return {
+            "success": True,
+            "cookie_id": cid,
+            "settings": normalized,
+            "message": "通知事件配置已保存",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"更新通知事件配置失败: {str(e)}")
+
 
 @app.get('/notification-templates')
 def get_notification_templates(current_user: Dict[str, Any] = Depends(get_current_user)):
@@ -6242,6 +6499,652 @@ class ItemSearchMultipleRequest(BaseModel):
     keyword: str
     total_pages: int = 1
 
+class GoofishLinkParseRequest(BaseModel):
+    cookie_id: str
+    url: str
+    page_number: int = Field(default=1, ge=1)
+    page_size: int = Field(default=20, ge=1, le=50)
+
+
+class GoofishItemView(BaseModel):
+    item_id: str = ""
+    category_id: str = ""
+    title: str = ""
+    description: str = ""
+    copywriting: str = ""
+    price: str = ""
+    images: List[str] = Field(default_factory=list)
+    main_image: str = ""
+    item_url: str = ""
+
+
+class GoofishShopItemsView(BaseModel):
+    user_id: str
+    page_number: int
+    page_size: int
+    current_count: int
+    has_more: bool
+    items: List[Dict[str, Any]]
+
+
+class GoofishLinkParseResponse(BaseModel):
+    success: bool
+    link_type: Literal["item", "shop"]
+    parsed: Dict[str, str]
+    data: Dict[str, Any]
+
+
+class GoofishReplicateStartRequest(BaseModel):
+    cookie_id: str
+    source_item_id: Optional[str] = ""
+    source_url: Optional[str] = ""
+    title: Optional[str] = ""
+    description: Optional[str] = ""
+    price: Optional[str] = ""
+    dry_run: bool = True
+
+
+class GoofishReplicateStartResponse(BaseModel):
+    success: bool
+    session_id: str
+
+
+class GoofishReplicateCheckResponse(BaseModel):
+    success: bool
+    status: Literal["pending", "running", "ready_manual_publish", "failed"]
+    message: str = ""
+    target_url: str = ""
+
+
+class GoofishReplicateLogsResponse(BaseModel):
+    success: bool
+    logs: List[Dict[str, Any]]
+
+
+def _extract_first_query_value(query: Dict[str, List[str]], keys: List[str]) -> str:
+    for key in keys:
+        values = query.get(key)
+        if values:
+            value = str(values[0]).strip()
+            if value:
+                return value
+    return ""
+
+
+def _sanitize_numeric_id(raw_value: str) -> str:
+    value = str(raw_value or "").strip()
+    if not value:
+        return ""
+    if value.isdigit():
+        return value
+    match = re.search(r"\d{6,}", value)
+    if match:
+        return match.group(0)
+    return value
+
+
+def _normalize_goofish_asset_url(url_value: str) -> str:
+    url_value = (url_value or "").strip()
+    if not url_value:
+        return ""
+    if url_value.startswith("//"):
+        return f"https:{url_value}"
+    if url_value.startswith("/"):
+        return f"https://www.goofish.com{url_value}"
+    return url_value
+
+
+def _parse_goofish_link(url_text: str) -> Dict[str, str]:
+    candidate = (url_text or "").strip()
+    if not candidate:
+        raise HTTPException(status_code=400, detail="链接不能为空")
+
+    parsed_url = urlparse(candidate)
+    if not parsed_url.netloc and parsed_url.path.lower().startswith(("goofish.com/", "www.goofish.com/")):
+        candidate = f"https://{candidate}"
+        parsed_url = urlparse(candidate)
+    host = (parsed_url.netloc or "").lower()
+    path = (parsed_url.path or "").rstrip("/").lower()
+    query = parse_qs(parsed_url.query or "")
+
+    if host != "goofish.com" and not host.endswith(".goofish.com"):
+        raise HTTPException(status_code=400, detail="仅支持 goofish.com 域名链接")
+
+    if path == "/item":
+        item_id_raw = _extract_first_query_value(query, ["id", "itemId", "item_id"])
+        item_id = _sanitize_numeric_id(item_id_raw)
+        if not item_id:
+            raise HTTPException(status_code=400, detail="商品链接缺少 id/itemId/item_id 参数")
+        if item_id != item_id_raw:
+            logger.info(f"商品链接ID已自动纠正: {item_id_raw} -> {item_id}")
+        return {
+            "link_type": "item",
+            "item_id": item_id,
+            "user_id": "",
+            "normalized_url": f"https://www.goofish.com/item?id={item_id}"
+        }
+
+    if path == "/personal":
+        user_id_raw = _extract_first_query_value(query, ["userId", "user_id"])
+        user_id = _sanitize_numeric_id(user_id_raw)
+        if not user_id:
+            raise HTTPException(status_code=400, detail="店铺链接缺少 userId/user_id 参数")
+        if user_id != user_id_raw:
+            logger.info(f"店铺链接userId已自动纠正: {user_id_raw} -> {user_id}")
+        return {
+            "link_type": "shop",
+            "item_id": "",
+            "user_id": user_id,
+            "normalized_url": f"https://www.goofish.com/personal?userId={user_id}"
+        }
+
+    raise HTTPException(status_code=400, detail="仅支持 /item 与 /personal 链接")
+
+
+def _derive_has_more(shop_result: Dict[str, Any], page_size: int, current_count: int) -> bool:
+    raw_data = shop_result.get("raw_data", {}) if isinstance(shop_result, dict) else {}
+    if isinstance(raw_data, dict):
+        for key in ("hasMore", "hasNext", "more"):
+            if key in raw_data:
+                return bool(raw_data.get(key))
+
+        total_pages = raw_data.get("totalPage") or raw_data.get("totalPages")
+        current_page = raw_data.get("pageNumber") or shop_result.get("page_number", 1)
+        try:
+            if total_pages is not None:
+                return int(current_page) < int(total_pages)
+        except (ValueError, TypeError):
+            pass
+
+    return current_count >= page_size
+
+
+def _build_goofish_copywriting(title: str, description: str) -> str:
+    title_text = str(title or "").strip()
+    desc_text = str(description or "").strip()
+    if title_text and desc_text:
+        return f"{title_text}\n{desc_text}"
+    return title_text or desc_text
+
+
+def _resolve_replicate_source_item(source_item_id: str, source_url: str) -> Dict[str, str]:
+    item_id_raw = str(source_item_id or "").strip()
+    item_id = _sanitize_numeric_id(item_id_raw)
+    url_text = str(source_url or "").strip()
+
+    if item_id:
+        if item_id != item_id_raw:
+            logger.info(f"复刻来源 source_item_id 已自动纠正: {item_id_raw} -> {item_id}")
+        normalized_url = url_text if url_text else f"https://www.goofish.com/item?id={item_id}"
+        return {
+            "item_id": item_id,
+            "normalized_url": normalized_url
+        }
+
+    if not url_text:
+        raise HTTPException(status_code=400, detail="source_item_id 与 source_url 不能同时为空")
+
+    parsed = _parse_goofish_link(url_text)
+    if parsed.get("link_type") != "item":
+        raise HTTPException(status_code=400, detail="source_url 必须是商品链接；店铺场景请从店铺商品卡片点击复刻")
+
+    return {
+        "item_id": parsed.get("item_id", ""),
+        "normalized_url": parsed.get("normalized_url", url_text),
+    }
+
+
+def _build_replicate_item_payload(
+    item_view: Dict[str, Any],
+    normalized_source_url: str,
+    title_override: str = "",
+    description_override: str = "",
+    price_override: str = "",
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    source_title = str(item_view.get("title") or "").strip()
+    source_description = str(item_view.get("description") or "").strip()
+    source_price = str(item_view.get("price") or "").strip()
+    title = str(title_override or source_title or "").strip()
+    description = str(description_override or source_description or "").strip()
+    price = str(price_override or source_price or "").strip()
+    category_id = str(item_view.get("category_id") or "").strip()
+    item_id = str(item_view.get("item_id") or "").strip()
+
+    images = item_view.get("images") or []
+    if not isinstance(images, list):
+        images = []
+    normalized_images: List[str] = []
+    main_image = _normalize_goofish_asset_url(str(item_view.get("main_image") or ""))
+    if main_image and main_image not in normalized_images:
+        normalized_images.append(main_image)
+    for img in images:
+        normalized = _normalize_goofish_asset_url(str(img or ""))
+        if normalized and normalized not in normalized_images:
+            normalized_images.append(normalized)
+
+    item_url = str(item_view.get("item_url") or "").strip()
+    if not item_url:
+        item_url = normalized_source_url or (f"https://www.goofish.com/item?id={item_id}" if item_id else "")
+    item_url = _normalize_goofish_asset_url(item_url)
+    if item_url and not item_url.startswith(("http://", "https://")):
+        item_url = f"https://www.goofish.com/item?id={item_id}" if item_id else ""
+
+    source_url = _normalize_goofish_asset_url(str(normalized_source_url or "").strip())
+    if source_url and not source_url.startswith(("http://", "https://")):
+        source_url = ""
+    if not source_url:
+        source_url = item_url or (f"https://www.goofish.com/item?id={item_id}" if item_id else "")
+
+    return {
+        "item_id": item_id,
+        "category_id": category_id,
+        "title": title,
+        "description": description,
+        "copywriting": _build_goofish_copywriting(title, description),
+        "price": price,
+        "source_price": source_price,
+        "images": normalized_images,
+        "main_image": normalized_images[0] if normalized_images else "",
+        "item_url": item_url,
+        "source_url": source_url,
+        "dry_run": bool(dry_run),
+        "draft": {
+            "title": title,
+            "description": description,
+            "price": price,
+            "preferred_image_urls": normalized_images,
+        },
+        "item": {
+            "title": source_title,
+            "description": source_description,
+            "price": source_price,
+            "image_urls": normalized_images,
+            "link": item_url,
+            "keyword": source_title,
+            "item_id": item_id,
+            "category_id": category_id,
+        },
+    }
+
+
+async def _update_goofish_replicate_session(
+    session_id: str,
+    *,
+    status: Optional[str] = None,
+    message: Optional[str] = None,
+    target_url: Optional[str] = None,
+    publisher: Any = None,
+    close_task: Any = None,
+) -> None:
+    async with goofish_replicate_lock:
+        session = goofish_replicate_sessions.get(session_id)
+        if not session:
+            return
+        if status is not None:
+            session["status"] = status
+        if message is not None:
+            session["message"] = message
+        if target_url is not None:
+            session["target_url"] = target_url
+        if publisher is not None:
+            session["publisher"] = publisher
+        if close_task is not None:
+            session["close_task"] = close_task
+        session["updated_at"] = time.time()
+
+
+def _build_goofish_replicate_check_payload(session: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "success": True,
+        "status": session.get("status", "failed"),
+        "message": session.get("message", ""),
+        "target_url": session.get("target_url", ""),
+    }
+
+
+async def _auto_close_goofish_replicate_runtime(session_id: str, delay_seconds: int = 1200) -> None:
+    await asyncio.sleep(max(60, int(delay_seconds or 1200)))
+    publisher = None
+    async with goofish_replicate_lock:
+        session = goofish_replicate_sessions.get(session_id)
+        if not session:
+            return
+        publisher = session.get("publisher")
+        session["publisher"] = None
+        session["close_task"] = None
+    if publisher:
+        try:
+            await publisher.close()
+        except Exception as close_err:
+            logger.warning(f"自动关闭复刻浏览器失败: {close_err}")
+
+
+async def _run_goofish_replicate_session(
+    session_id: str,
+    user_id: int,
+    cookie_id: str,
+    cookies_str: str,
+    item_payload: Dict[str, Any],
+    log_id: Optional[int],
+) -> None:
+    publisher = None
+    try:
+        await _update_goofish_replicate_session(session_id, status="running", message="准备中：启动复刻会话")
+        if log_id:
+            db_manager.update_goofish_replicate_log_status(log_id, "running", "准备中：启动复刻会话")
+
+        from utils.goofish_replicate_publisher import GoofishReplicatePublisher
+
+        publisher = GoofishReplicatePublisher(cookies_str, cookie_id=cookie_id, headless=False)
+
+        async def _progress_callback(msg: str):
+            await _update_goofish_replicate_session(session_id, status="running", message=msg)
+            if log_id:
+                db_manager.update_goofish_replicate_log_status(log_id, "running", str(msg or ""))
+
+        result = await publisher.replicate(item_payload, progress_callback=_progress_callback)
+        target_url = str(result.get("target_url") or "")
+        ready_message = str(result.get("message") or "已完成自动填充，请人工确认发布")
+        close_task = asyncio.create_task(_auto_close_goofish_replicate_runtime(session_id, delay_seconds=1200))
+
+        await _update_goofish_replicate_session(
+            session_id,
+            status="ready_manual_publish",
+            message=ready_message,
+            target_url=target_url,
+            publisher=publisher,
+            close_task=close_task,
+        )
+        if log_id:
+            db_manager.update_goofish_replicate_log_status(log_id, "ready_manual_publish", ready_message, target_url=target_url)
+        publisher = None
+    except Exception as e:
+        error_message = str(e)
+        # 统一类目失败提示，便于前端明确展示
+        if "类目" in error_message:
+            error_message = "类目自动带出失败，请人工处理"
+        failed_target_url = ""
+        keep_runtime_for_manual = False
+        try:
+            if publisher and getattr(publisher, "page", None):
+                failed_target_url = str(getattr(publisher.page, "url", "") or "")
+                if not failed_target_url:
+                    failed_target_url = str(getattr(publisher, "PUBLISH_URL", "") or "")
+                keep_runtime_for_manual = True
+        except Exception:
+            keep_runtime_for_manual = False
+
+        if keep_runtime_for_manual:
+            failed_message = f"{error_message}。已保留当前页面，请手动补充后自行发布"
+            close_task = asyncio.create_task(_auto_close_goofish_replicate_runtime(session_id, delay_seconds=7200))
+            await _update_goofish_replicate_session(
+                session_id,
+                status="failed",
+                message=failed_message,
+                target_url=failed_target_url,
+                publisher=publisher,
+                close_task=close_task,
+            )
+            if log_id:
+                db_manager.update_goofish_replicate_log_status(log_id, "failed", failed_message, target_url=failed_target_url)
+            publisher = None
+        else:
+            await _update_goofish_replicate_session(session_id, status="failed", message=error_message)
+            if log_id:
+                db_manager.update_goofish_replicate_log_status(log_id, "failed", error_message)
+    finally:
+        if publisher:
+            try:
+                await publisher.close()
+            except Exception:
+                pass
+        async with goofish_replicate_lock:
+            if goofish_replicate_active_users.get(user_id) == session_id:
+                del goofish_replicate_active_users[user_id]
+
+
+@app.post("/goofish/link/parse")
+async def parse_goofish_link(
+    request: GoofishLinkParseRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """解析闲鱼商品链接或店铺链接（只读）。"""
+    user_id = current_user["user_id"]
+    user_cookies = db_manager.get_all_cookies(user_id) or {}
+    if request.cookie_id not in user_cookies:
+        raise HTTPException(status_code=403, detail="无权访问该 cookie_id")
+
+    cookies_str = (user_cookies.get(request.cookie_id) or "").strip()
+    if not cookies_str:
+        raise HTTPException(status_code=400, detail="指定账号 Cookie 为空")
+
+    parsed = _parse_goofish_link(request.url)
+    parsed_meta = {
+        "item_id": parsed.get("item_id", ""),
+        "user_id": parsed.get("user_id", ""),
+        "normalized_url": parsed.get("normalized_url", "")
+    }
+
+    from XianyuAutoAsync import XianyuLive
+    xianyu_instance = XianyuLive(cookies_str, request.cookie_id)
+    try:
+        if parsed["link_type"] == "item":
+            item_id = parsed["item_id"]
+            detail_response = await xianyu_instance.get_item_info(item_id)
+            if isinstance(detail_response, dict) and detail_response.get("error"):
+                raise HTTPException(status_code=502, detail=f"商品解析失败: {detail_response['error']}")
+
+            item_view = xianyu_instance.build_item_view_from_detail_response(
+                detail_response=detail_response or {},
+                item_id=item_id,
+                fallback_url=parsed["normalized_url"]
+            )
+            description = item_view.get("description", "").strip()
+            copywriting = item_view.get("title", "").strip()
+            if description:
+                copywriting = f"{copywriting}\n{description}" if copywriting else description
+            item_view["copywriting"] = copywriting
+
+            return {
+                "success": True,
+                "link_type": "item",
+                "parsed": parsed_meta,
+                "data": item_view
+            }
+
+        shop_result = await xianyu_instance.get_item_list_info(
+            page_number=request.page_number,
+            page_size=request.page_size,
+            target_user_id=parsed["user_id"],
+            save_to_db=False,
+            verbose_log=False
+        )
+        if shop_result.get("error"):
+            raise HTTPException(status_code=502, detail=f"店铺目录解析失败: {shop_result['error']}")
+
+        raw_items = shop_result.get("items", []) or []
+        mapped_items: List[Dict[str, Any]] = []
+        for item in raw_items:
+            item_id = str(item.get("id", "") or "")
+            pic_info = item.get("pic_info", {}) or {}
+            image_url = _normalize_goofish_asset_url(pic_info.get("picUrl", ""))
+            detail_url = _normalize_goofish_asset_url(str(item.get("detail_url", "") or ""))
+            if not detail_url or not detail_url.startswith(("http://", "https://")):
+                detail_url = f"https://www.goofish.com/item?id={item_id}" if item_id else ""
+
+            mapped_items.append({
+                "id": item_id,
+                "item_id": item_id,
+                "category_id": str(item.get("category_id", "") or ""),
+                "title": str(item.get("title", "") or ""),
+                "price": str(item.get("price", "") or ""),
+                "price_text": str(item.get("price_text", "") or ""),
+                "main_image": image_url,
+                "item_url": detail_url
+            })
+
+        current_count = int(shop_result.get("current_count", len(mapped_items)) or 0)
+        has_more = _derive_has_more(shop_result, request.page_size, current_count)
+
+        return {
+            "success": True,
+            "link_type": "shop",
+            "parsed": parsed_meta,
+            "data": {
+                "user_id": parsed["user_id"],
+                "page_number": request.page_number,
+                "page_size": request.page_size,
+                "current_count": current_count,
+                "has_more": has_more,
+                "items": mapped_items
+            }
+        }
+    finally:
+        try:
+            await xianyu_instance.close_session()
+        except Exception:
+            pass
+
+
+@app.post("/goofish/replicate/start", response_model=GoofishReplicateStartResponse)
+async def start_goofish_replicate(
+    request: GoofishReplicateStartRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """启动闲鱼复刻发布会话（半自动，不自动点击发布）。"""
+    user_id = int(current_user["user_id"])
+    user_cookies = db_manager.get_all_cookies(user_id) or {}
+    if request.cookie_id not in user_cookies:
+        raise HTTPException(status_code=403, detail="无权访问该 cookie_id")
+
+    cookies_str = str(user_cookies.get(request.cookie_id) or "").strip()
+    if not cookies_str:
+        raise HTTPException(status_code=400, detail="指定账号 Cookie 为空")
+
+    async with goofish_replicate_lock:
+        active_session_id = goofish_replicate_active_users.get(user_id)
+        if active_session_id:
+            active_session = goofish_replicate_sessions.get(active_session_id, {})
+            if active_session.get("status") in {"pending", "running"}:
+                raise HTTPException(status_code=409, detail="已有复刻任务在执行，请稍后重试")
+            goofish_replicate_active_users.pop(user_id, None)
+
+    source_meta = _resolve_replicate_source_item(request.source_item_id, request.source_url)
+    source_item_id = str(source_meta.get("item_id") or "").strip()
+    source_url = str(source_meta.get("normalized_url") or "").strip()
+    if not source_item_id:
+        raise HTTPException(status_code=400, detail="无法解析来源商品ID")
+
+    from XianyuAutoAsync import XianyuLive
+    xianyu_instance = XianyuLive(cookies_str, request.cookie_id)
+    try:
+        detail_response = await xianyu_instance.get_item_info(source_item_id)
+        if isinstance(detail_response, dict) and detail_response.get("error"):
+            raise HTTPException(status_code=502, detail=f"来源商品详情获取失败: {detail_response['error']}")
+
+        item_view = xianyu_instance.build_item_view_from_detail_response(
+            detail_response=detail_response or {},
+            item_id=source_item_id,
+            fallback_url=source_url,
+        )
+    finally:
+        try:
+            await xianyu_instance.close_session()
+        except Exception:
+            pass
+
+    item_payload = _build_replicate_item_payload(
+        item_view=item_view,
+        normalized_source_url=source_url,
+        title_override=str(request.title or "").strip(),
+        description_override=str(request.description or "").strip(),
+        price_override=str(request.price or "").strip(),
+        dry_run=bool(request.dry_run),
+    )
+
+    source_url_for_log = str(item_payload.get("source_url") or source_url or "").strip()
+    log_id = db_manager.create_goofish_replicate_log(
+        user_id=user_id,
+        cookie_id=request.cookie_id,
+        source_url=source_url_for_log,
+        source_item_id=source_item_id,
+        status="pending",
+        message="准备中：等待执行",
+    )
+
+    session_id = secrets.token_urlsafe(18)
+    session_record = {
+        "session_id": session_id,
+        "user_id": user_id,
+        "cookie_id": request.cookie_id,
+        "source_url": source_url_for_log,
+        "source_item_id": source_item_id,
+        "status": "pending",
+        "message": "准备中：等待执行",
+        "target_url": "",
+        "log_id": log_id,
+        "created_at": time.time(),
+        "updated_at": time.time(),
+        "publisher": None,
+        "close_task": None,
+    }
+
+    async with goofish_replicate_lock:
+        goofish_replicate_sessions[session_id] = session_record
+        goofish_replicate_active_users[user_id] = session_id
+
+    task = asyncio.create_task(
+        _run_goofish_replicate_session(
+            session_id=session_id,
+            user_id=user_id,
+            cookie_id=request.cookie_id,
+            cookies_str=cookies_str,
+            item_payload=item_payload,
+            log_id=log_id,
+        )
+    )
+    async with goofish_replicate_lock:
+        if session_id in goofish_replicate_sessions:
+            goofish_replicate_sessions[session_id]["task"] = task
+
+    return {
+        "success": True,
+        "session_id": session_id
+    }
+
+
+@app.get("/goofish/replicate/check/{session_id}", response_model=GoofishReplicateCheckResponse)
+async def check_goofish_replicate(
+    session_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """查询复刻会话执行状态。"""
+    user_id = int(current_user["user_id"])
+    async with goofish_replicate_lock:
+        session = goofish_replicate_sessions.get(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="会话不存在或已过期")
+        if int(session.get("user_id", 0)) != user_id:
+            raise HTTPException(status_code=403, detail="无权访问该复刻会话")
+        return _build_goofish_replicate_check_payload(session)
+
+
+@app.get("/goofish/replicate/logs", response_model=GoofishReplicateLogsResponse)
+async def get_goofish_replicate_logs(
+    limit: int = 20,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """获取当前用户最近复刻执行记录。"""
+    user_id = int(current_user["user_id"])
+    safe_limit = max(1, min(20, int(limit or 20)))
+    logs = db_manager.get_goofish_replicate_logs(user_id=user_id, limit=safe_limit)
+    return {
+        "success": True,
+        "logs": logs
+    }
+
+
 @app.post("/items/search")
 async def search_items(
     search_request: ItemSearchRequest,
@@ -6506,6 +7409,11 @@ class AIReplySettings(BaseModel):
     max_discount_percent: int = 10
     max_discount_amount: int = 100
     max_bargain_rounds: int = 3
+    kb_enabled: bool = False
+    kb_top_k: int = Field(default=3, ge=1, le=10)
+    web_search_enabled: bool = False
+    web_search_top_k: int = Field(default=3, ge=1, le=8)
+    web_search_timeout_sec: int = Field(default=6, ge=3, le=20)
     custom_prompts: str = ""
 
 
@@ -6515,6 +7423,29 @@ class AIConfigPreset(BaseModel):
     api_key: str = ""
     base_url: str = ""
     api_type: str = ""
+
+
+class AIKBDocumentPayload(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+    content: str = Field(..., min_length=1, max_length=50000)
+    enabled: bool = True
+
+
+class AIKBSearchPayload(BaseModel):
+    query: str = Field(..., min_length=1, max_length=500)
+    top_k: int = Field(default=3, ge=1, le=10)
+
+
+class AIModelDiscoverPayload(BaseModel):
+    base_url: str = Field(..., min_length=1, max_length=1000)
+    api_key: str = Field(..., min_length=1, max_length=2048)
+    api_type: str = Field(default="", max_length=64)
+
+
+class AIWebSearchTestPayload(BaseModel):
+    query: str = Field(..., min_length=1, max_length=500)
+    top_k: Optional[int] = Field(default=None, ge=1, le=8)
+    timeout_sec: Optional[int] = Field(default=None, ge=3, le=20)
 
 
 @app.delete("/items/batch")
@@ -6576,10 +7507,6 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
         if cookie_id not in user_cookies:
             raise HTTPException(status_code=403, detail="无权限操作该Cookie")
 
-        # 检查账号是否存在
-        if cookie_manager.manager is None:
-            raise HTTPException(status_code=500, detail='CookieManager 未就绪')
-
         # 保存设置
         settings_dict = settings.dict()
         success = db_manager.save_ai_reply_settings(cookie_id, settings_dict)
@@ -6617,6 +7544,496 @@ def get_all_ai_reply_settings(current_user: Dict[str, Any] = Depends(get_current
         return user_settings
     except Exception as e:
         logger.error(f"获取所有AI回复设置异常: {e}")
+        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
+
+
+MODEL_DISCOVERY_PROVIDER_META: Dict[str, Dict[str, Any]] = {
+    "openai": {
+        "display": "OpenAI",
+        "api_type": "openai",
+        "base_url": "https://api.openai.com/v1",
+        "key_hint": "通常以 sk- 开头",
+        "sample_models": ["gpt-4o", "gpt-4o-mini", "o4-mini"],
+    },
+    "claude": {
+        "display": "Claude (Anthropic)",
+        "api_type": "anthropic",
+        "base_url": "https://api.anthropic.com",
+        "key_hint": "通常以 sk-ant- 开头",
+        "sample_models": ["claude-3-5-sonnet", "claude-3-5-haiku"],
+    },
+    "deepseek": {
+        "display": "DeepSeek",
+        "api_type": "openai",
+        "base_url": "https://api.deepseek.com/v1",
+        "key_hint": "通常以 sk- 开头",
+        "sample_models": ["deepseek-chat", "deepseek-reasoner (R1 满血)"],
+    },
+    "zhipu": {
+        "display": "智谱 ChatGLM",
+        "api_type": "openai",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "key_hint": "通常以 key 或 zhipu 相关前缀",
+        "sample_models": ["glm-4-plus", "glm-4-air", "glm-4-flash"],
+    },
+    "doubao": {
+        "display": "豆包 (火山方舟)",
+        "api_type": "openai",
+        "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "key_hint": "通常使用方舟 API Key",
+        "sample_models": ["doubao 系列", "deepseek-r1 系列（方舟托管）"],
+    },
+    "dashscope": {
+        "display": "阿里云 DashScope",
+        "api_type": "openai",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "key_hint": "通常使用 DashScope API Key",
+        "sample_models": ["qwen 系列", "deepseek-v3.2", "kimi-k2.5"],
+    },
+    "gemini": {
+        "display": "Google Gemini",
+        "api_type": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "key_hint": "通常以 AIza 开头",
+        "sample_models": ["gemini-2.0-flash", "gemini-2.0-pro"],
+    },
+    "azure_openai": {
+        "display": "Azure OpenAI",
+        "api_type": "azure_openai",
+        "base_url": "https://{resource}.openai.azure.com",
+        "key_hint": "使用 Azure 资源密钥",
+        "sample_models": ["由 Azure 部署名决定"],
+    },
+    "ollama": {
+        "display": "Ollama",
+        "api_type": "ollama",
+        "base_url": "http://127.0.0.1:11434",
+        "key_hint": "本地通常不需要 API Key",
+        "sample_models": ["qwen2.5", "llama3.1", "deepseek-r1"],
+    },
+    "openai_compatible": {
+        "display": "OpenAI 兼容接口",
+        "api_type": "openai",
+        "base_url": "https://your-endpoint/v1",
+        "key_hint": "通常使用 Bearer Token",
+        "sample_models": ["以供应商文档为准"],
+    },
+}
+
+
+def _ensure_parsed_base_url(base_url: str):
+    parsed = urlparse((base_url or "").strip())
+    if not parsed.scheme or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="API地址格式不正确，请填写完整URL")
+    return parsed
+
+
+def _detect_model_provider(api_type: str, base_url: str, api_key: str) -> str:
+    normalized = (api_type or "").strip().lower()
+    if normalized == "dashscope":
+        return "dashscope"
+    if normalized in {"anthropic", "claude"}:
+        return "claude"
+    if normalized in {"gemini"}:
+        return "gemini"
+    if normalized in {"azure_openai"}:
+        return "azure_openai"
+    if normalized in {"ollama"}:
+        return "ollama"
+
+    parsed = _ensure_parsed_base_url(base_url)
+    host = (parsed.netloc or "").lower()
+    path = (parsed.path or "").lower()
+    key = (api_key or "").lower()
+
+    if "anthropic.com" in host or key.startswith("sk-ant-"):
+        return "claude"
+    if "generativelanguage.googleapis.com" in host:
+        return "gemini"
+    if "openai.azure.com" in host or "/openai/deployments/" in path:
+        return "azure_openai"
+    if "ollama" in host or host.endswith(":11434"):
+        return "ollama"
+    if "deepseek.com" in host:
+        return "deepseek"
+    if "bigmodel.cn" in host or "zhipu" in host:
+        return "zhipu"
+    if "volces.com" in host or "volcengineapi.com" in host or "doubao" in host:
+        return "doubao"
+    if "dashscope.aliyuncs.com" in host:
+        return "dashscope"
+    if "openai.com" in host:
+        return "openai"
+    return "openai_compatible"
+
+
+def _provider_api_type(provider: str) -> str:
+    return MODEL_DISCOVERY_PROVIDER_META.get(provider, MODEL_DISCOVERY_PROVIDER_META["openai_compatible"]).get("api_type", "openai")
+
+
+def _safe_error_snippet(raw_text: str, limit: int = 240) -> str:
+    text = (raw_text or "").strip().replace("\n", " ").replace("\r", " ")
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}..."
+
+
+def _normalize_path_for_candidates(path: str) -> str:
+    normalized = (path or "").strip()
+    if not normalized:
+        return ""
+    if not normalized.startswith("/"):
+        normalized = f"/{normalized}"
+    normalized = normalized.rstrip("/")
+    lowered = normalized.lower()
+    for suffix in ("/chat/completions", "/responses", "/completions", "/messages"):
+        if lowered.endswith(suffix):
+            normalized = normalized[: -len(suffix)]
+            break
+    return normalized.rstrip("/")
+
+
+def _build_absolute_url(parsed_url, path: str, query: str = "") -> str:
+    normalized_path = path if path.startswith("/") else f"/{path}"
+    return urlunparse((parsed_url.scheme, parsed_url.netloc, normalized_path, "", query, ""))
+
+
+def _build_openai_compatible_model_urls(base_url: str, provider: str) -> List[str]:
+    parsed = _ensure_parsed_base_url(base_url)
+    normalized_path = _normalize_path_for_candidates(parsed.path or "")
+    lowered = normalized_path.lower()
+    candidates: List[str] = []
+
+    def add(path: str):
+        url = _build_absolute_url(parsed, path)
+        if url not in candidates:
+            candidates.append(url)
+
+    if lowered.endswith("/models"):
+        add(normalized_path)
+    if lowered.endswith("/v1"):
+        add(f"{normalized_path}/models")
+    if lowered.endswith("/v3"):
+        add(f"{normalized_path}/models")
+    if lowered.endswith("/v4"):
+        add(f"{normalized_path}/models")
+
+    if "/v1/" in lowered:
+        idx = lowered.find("/v1/")
+        add(f"{normalized_path[:idx + 3]}/models")
+    if "/api/v3/" in lowered:
+        idx = lowered.find("/api/v3/")
+        add(f"{normalized_path[:idx + 7]}/models")
+    if "/api/paas/v4/" in lowered:
+        idx = lowered.find("/api/paas/v4/")
+        add(f"{normalized_path[:idx + 12]}/models")
+
+    if normalized_path:
+        add(f"{normalized_path}/models")
+    add("/v1/models")
+    add("/models")
+
+    if provider == "doubao":
+        add("/api/v3/models")
+    if provider == "zhipu":
+        add("/api/paas/v4/models")
+    if provider == "dashscope":
+        add("/compatible-mode/v1/models")
+
+    return candidates
+
+
+def _build_anthropic_models_url(base_url: str) -> str:
+    parsed = _ensure_parsed_base_url(base_url)
+    path = _normalize_path_for_candidates(parsed.path or "")
+    if path.endswith("/v1"):
+        target_path = f"{path}/models"
+    elif path.endswith("/v1/models"):
+        target_path = path
+    else:
+        target_path = "/v1/models"
+    return _build_absolute_url(parsed, target_path)
+
+
+def _build_gemini_models_url(base_url: str, api_key: str) -> str:
+    parsed = _ensure_parsed_base_url(base_url)
+    return _build_absolute_url(parsed, "/v1beta/models", query=urlencode({"key": api_key}))
+
+
+def _build_azure_models_url(base_url: str) -> str:
+    parsed = _ensure_parsed_base_url(base_url)
+    existing_qs = parse_qs(parsed.query or "")
+    api_version = (existing_qs.get("api-version") or ["2024-10-21"])[0]
+    return _build_absolute_url(parsed, "/openai/models", query=urlencode({"api-version": api_version}))
+
+
+def _build_ollama_tags_url(base_url: str) -> str:
+    parsed = _ensure_parsed_base_url(base_url)
+    path = _normalize_path_for_candidates(parsed.path or "")
+    if path.endswith("/v1"):
+        path = path[:-3]
+    if not path:
+        path = ""
+    return _build_absolute_url(parsed, f"{path}/api/tags")
+
+
+def _extract_models_from_payload(provider: str, payload: Dict[str, Any]) -> List[str]:
+    model_ids: List[str] = []
+    seen = set()
+
+    def push(value: Any):
+        name = str(value or "").strip()
+        if not name:
+            return
+        if provider == "gemini" and "/" in name:
+            name = name.split("/")[-1]
+        if name and name not in seen:
+            seen.add(name)
+            model_ids.append(name)
+
+    if provider == "gemini":
+        for row in payload.get("models", []) or []:
+            if isinstance(row, dict):
+                push(row.get("name") or row.get("displayName"))
+        return model_ids
+
+    data = payload.get("data")
+    if isinstance(data, list):
+        for row in data:
+            if isinstance(row, dict):
+                push(row.get("id") or row.get("name"))
+    if isinstance(payload.get("models"), list):
+        for row in payload.get("models", []):
+            if isinstance(row, dict):
+                push(row.get("id") or row.get("name"))
+            else:
+                push(row)
+    return model_ids
+
+
+def _prioritize_models_for_provider(provider: str, model_ids: List[str]) -> List[str]:
+    """按厂商偏好排序模型，优先把最可能可直接调用的模型放前面。"""
+    if not model_ids:
+        return []
+    if provider != "doubao":
+        return model_ids
+
+    endpoint_models = [m for m in model_ids if str(m).lower().startswith("ep-")]
+    non_endpoint_models = [m for m in model_ids if m not in endpoint_models]
+    # 豆包优先接入点ID，避免前端自动选到账号无权限的公共模型名
+    return endpoint_models + non_endpoint_models
+
+
+def _enhance_ai_reply_error(cookie_id: str, raw_error: str) -> str:
+    """将上游错误增强为可操作提示。"""
+    message = str(raw_error or "").strip()
+    if not message:
+        return message
+
+    try:
+        settings = db_manager.get_ai_reply_settings(cookie_id) or {}
+        base_url = str(settings.get("base_url") or "").lower()
+    except Exception:
+        base_url = ""
+
+    is_doubao = ("volces.com" in base_url) or ("ark.cn-" in base_url)
+    if is_doubao and "InvalidEndpointOrModel.NotFound" in message:
+        return (
+            f"{message}。建议：该豆包模型/接入点在当前账号不可用，请在方舟控制台确认模型已开通并改用可访问的模型ID，"
+            f"优先使用推理接入点ID（通常以 ep- 开头）。"
+        )
+
+    return message
+
+
+def _build_model_discovery_guide(provider: str) -> str:
+    meta = MODEL_DISCOVERY_PROVIDER_META.get(provider, MODEL_DISCOVERY_PROVIDER_META["openai_compatible"])
+    sample_models = "、".join(meta.get("sample_models", [])[:3]) or "请以供应商文档为准"
+    return (
+        f"识别厂商: {meta.get('display', provider)}; "
+        f"建议API地址: {meta.get('base_url', '-')} ; "
+        f"Key提示: {meta.get('key_hint', '-')}; "
+        f"常见模型: {sample_models}"
+    )
+
+
+def _diagnose_request_exception(provider: str, exc: Exception) -> str:
+    base_msg = _build_model_discovery_guide(provider)
+    if isinstance(exc, requests.exceptions.Timeout):
+        return f"拉取失败: 请求超时。{base_msg}"
+    if isinstance(exc, requests.exceptions.SSLError):
+        return f"拉取失败: SSL证书校验失败。{base_msg}"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return f"拉取失败: 无法连接到API地址（域名/端口/代理可能异常）。{base_msg}"
+    return f"拉取失败: 请求模型列表失败（{exc.__class__.__name__}）。{base_msg}"
+
+
+def _diagnose_http_error(provider: str, status_code: int, response_text: str, tried_urls: List[str]) -> str:
+    guide = _build_model_discovery_guide(provider)
+    snippet = _safe_error_snippet(response_text)
+    first_url = tried_urls[0] if tried_urls else "-"
+
+    if status_code in (401, 403):
+        return f"拉取失败: 鉴权失败(HTTP {status_code})，请检查 API Key 是否有效或权限不足。{guide}; 请求地址: {first_url}; 返回: {snippet}"
+    if status_code == 404:
+        return f"拉取失败: 模型列表端点不存在(HTTP 404)，API地址可能填成了聊天端点。{guide}; 尝试地址: {first_url}; 返回: {snippet}"
+    if status_code == 429:
+        return f"拉取失败: 请求过于频繁或额度不足(HTTP 429)。{guide}; 返回: {snippet}"
+    if status_code >= 500:
+        return f"拉取失败: 上游服务异常(HTTP {status_code})。{guide}; 返回: {snippet}"
+    return f"拉取失败: HTTP {status_code}。{guide}; 返回: {snippet}"
+
+
+def _can_fallback_manual_model_input(provider: str, http_errors: List[Dict[str, Any]]) -> bool:
+    """部分厂商不稳定提供模型列表接口，允许回退为手动填写模型。"""
+    if provider != "doubao":
+        return False
+    if not http_errors:
+        return False
+    status_codes = [int(row.get("status_code") or 0) for row in http_errors]
+    return all(code in (404, 405) for code in status_codes)
+
+
+@app.post("/ai-models/discover")
+def discover_ai_models(payload: AIModelDiscoverPayload, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """根据当前API配置在线获取可用模型列表，并给出厂商级诊断信息。"""
+    try:
+        base_url = (payload.base_url or "").strip()
+        api_key = (payload.api_key or "").strip()
+        if not base_url:
+            raise HTTPException(status_code=400, detail="缺少API地址")
+        if not api_key:
+            raise HTTPException(status_code=400, detail="缺少API密钥")
+
+        provider = _detect_model_provider(payload.api_type, base_url, api_key)
+        api_type = _provider_api_type(provider)
+        provider_meta = MODEL_DISCOVERY_PROVIDER_META.get(provider, MODEL_DISCOVERY_PROVIDER_META["openai_compatible"])
+
+        candidate_requests: List[Dict[str, Any]] = []
+        if api_type == "gemini":
+            candidate_requests.append({"url": _build_gemini_models_url(base_url, api_key), "headers": {}})
+        elif api_type == "anthropic":
+            candidate_requests.append({
+                "url": _build_anthropic_models_url(base_url),
+                "headers": {"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+            })
+        elif api_type == "azure_openai":
+            candidate_requests.append({"url": _build_azure_models_url(base_url), "headers": {"api-key": api_key}})
+        elif api_type == "ollama":
+            candidate_requests.append({"url": _build_ollama_tags_url(base_url), "headers": {}})
+            for url in _build_openai_compatible_model_urls(base_url, provider):
+                candidate_requests.append({"url": url, "headers": {"Authorization": f"Bearer {api_key}"}})
+        else:
+            for url in _build_openai_compatible_model_urls(base_url, provider):
+                candidate_requests.append({"url": url, "headers": {"Authorization": f"Bearer {api_key}"}})
+
+        tried_urls: List[str] = []
+        request_exceptions: List[Exception] = []
+        http_errors: List[Dict[str, Any]] = []
+
+        for request_meta in candidate_requests:
+            request_url = request_meta["url"]
+            headers = request_meta.get("headers") or {}
+            tried_urls.append(request_url)
+
+            try:
+                response = requests.get(request_url, headers=headers, timeout=12)
+            except requests.RequestException as e:
+                request_exceptions.append(e)
+                continue
+
+            if response.status_code >= 400:
+                http_errors.append({
+                    "status_code": response.status_code,
+                    "response_text": response.text,
+                    "url": request_url,
+                })
+                # 对明确鉴权和限流问题直接停止继续尝试
+                if response.status_code in (401, 403, 429):
+                    break
+                continue
+
+            try:
+                response_payload = response.json()
+            except ValueError:
+                http_errors.append({
+                    "status_code": 502,
+                    "response_text": "非JSON响应",
+                    "url": request_url,
+                })
+                continue
+
+            # Ollama 的 tags 接口单独解析
+            if provider == "ollama" and isinstance(response_payload.get("models"), list):
+                model_ids: List[str] = []
+                seen = set()
+                for row in response_payload.get("models", []):
+                    name = str((row or {}).get("name") or "").strip()
+                    if name and name not in seen:
+                        seen.add(name)
+                        model_ids.append(name)
+                if model_ids:
+                    prioritized = _prioritize_models_for_provider(provider, model_ids)
+                    return {
+                        "success": True,
+                        "provider": provider,
+                        "provider_display": provider_meta.get("display", provider),
+                        "api_type": api_type,
+                        "total": len(prioritized),
+                        "models": prioritized,
+                        "preferred_model": prioritized[0],
+                        "guide": _build_model_discovery_guide(provider),
+                    }
+
+            model_ids = _extract_models_from_payload(provider, response_payload)
+            if model_ids:
+                prioritized = _prioritize_models_for_provider(provider, model_ids)
+                return {
+                    "success": True,
+                    "provider": provider,
+                    "provider_display": provider_meta.get("display", provider),
+                    "api_type": api_type,
+                    "total": len(prioritized),
+                    "models": prioritized,
+                    "preferred_model": prioritized[0],
+                    "guide": _build_model_discovery_guide(provider),
+                }
+
+        if request_exceptions and not http_errors:
+            raise HTTPException(status_code=502, detail=_diagnose_request_exception(provider, request_exceptions[-1]))
+
+        if http_errors:
+            if _can_fallback_manual_model_input(provider, http_errors):
+                return {
+                    "success": True,
+                    "provider": provider,
+                    "provider_display": provider_meta.get("display", provider),
+                    "api_type": api_type,
+                    "total": 0,
+                    "models": [],
+                    "manual_input_required": True,
+                    "guide": (
+                        "已识别为豆包方舟。该厂商在部分环境下不提供模型列表接口（返回404/405属常见现象），"
+                        "请直接手动填写你在方舟控制台开通的模型ID。"
+                    ),
+                }
+            latest = http_errors[-1]
+            detail = _diagnose_http_error(
+                provider,
+                int(latest.get("status_code") or 500),
+                str(latest.get("response_text") or ""),
+                tried_urls,
+            )
+            raise HTTPException(status_code=400, detail=detail)
+
+        raise HTTPException(
+            status_code=404,
+            detail=f"拉取失败: 未检测到可用模型。{_build_model_discovery_guide(provider)}; 已尝试: {', '.join(tried_urls[:3])}",
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"获取可用模型失败: {e}")
         raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
 
 
@@ -6689,11 +8106,14 @@ def delete_ai_config_preset(
 def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
     """测试AI回复功能"""
     try:
-        # 检查账号是否存在
-        if cookie_manager.manager is None:
-            raise HTTPException(status_code=500, detail='CookieManager 未就绪')
+        user_id = current_user['user_id']
+        user_cookies = db_manager.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限访问该Cookie")
 
-        if cookie_id not in cookie_manager.manager.cookies:
+        # 检查账号是否存在（不依赖CookieManager运行态）
+        cookie_info = db_manager.get_cookie_by_id(cookie_id)
+        if not cookie_info:
             raise HTTPException(status_code=404, detail='账号不存在')
 
         # 检查是否启用AI回复
@@ -6722,12 +8142,175 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
         if reply:
             return {"message": "测试成功", "reply": reply}
         else:
+            last_error = ""
+            try:
+                last_error = ai_reply_engine.get_last_error(cookie_id) or ""
+            except Exception:
+                last_error = ""
+            if last_error:
+                enhanced_error = _enhance_ai_reply_error(cookie_id, last_error)
+                raise HTTPException(status_code=400, detail=f"AI回复生成失败: {enhanced_error}")
             raise HTTPException(status_code=400, detail="AI回复生成失败")
 
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"测试AI回复异常: {e}")
+        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
+
+
+@app.post("/ai-web-search-test/{cookie_id}")
+def test_ai_web_search(
+    cookie_id: str,
+    payload: AIWebSearchTestPayload,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """测试联网搜索能力"""
+    try:
+        user_id = current_user['user_id']
+        user_cookies = db_manager.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限访问该Cookie")
+
+        settings = db_manager.get_ai_reply_settings(cookie_id)
+        if not settings.get('web_search_enabled', False):
+            raise HTTPException(status_code=400, detail="当前账号未启用联网搜索增强")
+
+        top_k = payload.top_k if payload.top_k is not None else settings.get('web_search_top_k', 3)
+        timeout_sec = payload.timeout_sec if payload.timeout_sec is not None else settings.get('web_search_timeout_sec', 6)
+        results = ai_reply_engine.perform_web_search(
+            query=payload.query,
+            top_k=top_k,
+            timeout_sec=timeout_sec,
+            raise_on_error=True
+        )
+
+        return {
+            "success": True,
+            "query": payload.query,
+            "count": len(results),
+            "top_k": top_k,
+            "timeout_sec": timeout_sec,
+            "data": results
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"测试联网搜索异常: {e}")
+        raise HTTPException(status_code=400, detail=f"联网搜索失败: {str(e)}")
+
+
+@app.get("/ai-kb/{cookie_id}/documents")
+def list_ai_kb_documents(cookie_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取当前账号知识库文档列表"""
+    try:
+        user_id = current_user['user_id']
+        user_cookies = db_manager.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限访问该Cookie")
+
+        documents = db_manager.list_ai_kb_documents(user_id=user_id, cookie_id=cookie_id, limit=200)
+        return {"success": True, "total": len(documents), "data": documents}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"获取AI知识库文档列表失败: {e}")
+        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
+
+
+@app.post("/ai-kb/{cookie_id}/documents")
+def create_ai_kb_document(cookie_id: str, payload: AIKBDocumentPayload, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """新增当前账号知识库文档"""
+    try:
+        user_id = current_user['user_id']
+        user_cookies = db_manager.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限操作该Cookie")
+
+        doc_id = db_manager.upsert_ai_kb_document(
+            user_id=user_id,
+            cookie_id=cookie_id,
+            title=payload.title,
+            content=payload.content,
+            enabled=payload.enabled
+        )
+        if not doc_id:
+            raise HTTPException(status_code=400, detail="保存知识库文档失败")
+        return {"success": True, "id": doc_id, "message": "知识库文档创建成功"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"创建AI知识库文档失败: {e}")
+        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
+
+
+@app.put("/ai-kb/{cookie_id}/documents/{doc_id}")
+def update_ai_kb_document(cookie_id: str, doc_id: int, payload: AIKBDocumentPayload, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """更新当前账号知识库文档"""
+    try:
+        user_id = current_user['user_id']
+        user_cookies = db_manager.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限操作该Cookie")
+
+        updated_doc_id = db_manager.upsert_ai_kb_document(
+            user_id=user_id,
+            cookie_id=cookie_id,
+            title=payload.title,
+            content=payload.content,
+            enabled=payload.enabled,
+            doc_id=doc_id
+        )
+        if not updated_doc_id:
+            raise HTTPException(status_code=404, detail="知识库文档不存在或更新失败")
+        return {"success": True, "id": updated_doc_id, "message": "知识库文档更新成功"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"更新AI知识库文档失败: {e}")
+        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
+
+
+@app.delete("/ai-kb/{cookie_id}/documents/{doc_id}")
+def delete_ai_kb_document(cookie_id: str, doc_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """删除当前账号知识库文档"""
+    try:
+        user_id = current_user['user_id']
+        user_cookies = db_manager.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限操作该Cookie")
+
+        deleted = db_manager.delete_ai_kb_document(user_id=user_id, cookie_id=cookie_id, doc_id=doc_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="知识库文档不存在或删除失败")
+        return {"success": True, "message": "知识库文档删除成功"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"删除AI知识库文档失败: {e}")
+        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
+
+
+@app.post("/ai-kb/{cookie_id}/search")
+def search_ai_kb(cookie_id: str, payload: AIKBSearchPayload, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """知识库检索测试接口（用于联调）"""
+    try:
+        user_id = current_user['user_id']
+        user_cookies = db_manager.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限访问该Cookie")
+
+        data = db_manager.search_ai_kb_chunks(
+            user_id=user_id,
+            cookie_id=cookie_id,
+            query=payload.query,
+            top_k=payload.top_k
+        )
+        return {"success": True, "query": payload.query, "total": len(data), "data": data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"检索AI知识库失败: {e}")
         raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
 
 
@@ -7972,35 +9555,787 @@ def update_item_multi_quantity_delivery(cookie_id: str, item_id: str, delivery_d
 # ==================== 订单管理接口 ====================
 
 @app.get('/api/orders')
-def get_user_orders(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取当前用户的订单信息"""
+def get_user_orders(
+    cookie_id: str = Query(default=""),
+    days: int = Query(default=0, ge=0, le=365),
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """获取当前用户订单信息（支持按账号和最近N天过滤）"""
     try:
         from db_manager import db_manager
 
         user_id = current_user['user_id']
-        log_with_user('info', "查询用户订单信息", current_user)
+        cookie_id = str(cookie_id or "").strip()
+        days = max(0, min(int(days or 0), 365))
+        log_with_user('info', f"查询用户订单信息: cookie_id={cookie_id or 'ALL'}, days={days or 'ALL'}", current_user)
 
         # 获取用户的所有Cookie
-        user_cookies = db_manager.get_all_cookies(user_id)
+        user_cookies = db_manager.get_all_cookies(user_id) or {}
+        if cookie_id and cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权查询该账号订单")
+
+        if cookie_id:
+            target_cookie_ids = [cookie_id]
+        else:
+            target_cookie_ids = list(user_cookies.keys())
 
         # 获取所有订单数据
         all_orders = []
-        for cookie_id in user_cookies.keys():
-            orders = db_manager.get_orders_by_cookie(cookie_id, limit=1000)  # 增加限制数量
+        for target_cookie_id in target_cookie_ids:
+            per_cookie_limit = 3000 if cookie_id else 1200
+            orders = db_manager.get_orders_by_cookie(
+                target_cookie_id,
+                limit=per_cookie_limit,
+                days=days
+            )
             # 为每个订单添加cookie_id信息
             for order in orders:
-                order['cookie_id'] = cookie_id
+                order['cookie_id'] = target_cookie_id
                 all_orders.append(order)
 
         # 按创建时间倒序排列
         all_orders.sort(key=lambda x: x.get('created_at', ''), reverse=True)
 
+        order_ids = [str(order.get('order_id') or '').strip() for order in all_orders if str(order.get('order_id') or '').strip()]
+        summary_map = db_manager.get_order_proxy_info_summary_map(order_ids, user_id=user_id) if order_ids else {}
+        for order in all_orders:
+            order_id = str(order.get('order_id') or '').strip()
+            summary = summary_map.get(order_id) or {}
+            order['proxy_info_count'] = int(summary.get('proxy_info_count') or 0)
+            order['proxy_info_latest_at'] = summary.get('proxy_info_latest_at')
+            order['proxy_info_latest_summary'] = summary.get('proxy_info_latest_summary') or ''
+
         log_with_user('info', f"用户订单查询成功，共 {len(all_orders)} 条记录", current_user)
-        return {"success": True, "data": all_orders}
+        return {
+            "success": True,
+            "data": all_orders,
+            "filters": {
+                "cookie_id": cookie_id or None,
+                "days": days
+            }
+        }
 
     except Exception as e:
         log_with_user('error', f"查询用户订单失败: {str(e)}", current_user)
         raise HTTPException(status_code=500, detail=f"查询订单失败: {str(e)}")
+
+
+@app.post('/api/orders/sync-recent')
+async def sync_recent_orders(payload: Dict[str, Any] = Body(default={}), current_user: Dict[str, Any] = Depends(get_current_user)):
+    """主动同步最近订单（不依赖消息推送）"""
+    try:
+        from db_manager import db_manager
+        import cookie_manager
+        import aiohttp
+        from urllib.parse import unquote
+        from order_event_hub import publish_order_update_event
+
+        user_id = current_user['user_id']
+        payload = payload or {}
+        cookie_id_filter = str(payload.get('cookie_id') or '').strip()
+
+        try:
+            limit = int(payload.get('limit') or 20)
+        except (TypeError, ValueError):
+            limit = 20
+        limit = max(1, min(limit, 100))
+        try:
+            days = int(payload.get('days') or 0)
+        except (TypeError, ValueError):
+            days = 0
+        days = max(0, min(days, 90))
+        cutoff_ts_ms = 0
+        if days > 0:
+            cutoff_ts_ms = int((get_local_now() - timedelta(days=days)).timestamp() * 1000)
+        discover_limit = max(10, min(limit * 2, 30))
+        session_fetch_num = max(20, min(limit * 2, 40))
+        message_fetch_num = max(10, min(limit, 20))
+
+        user_cookies = db_manager.get_all_cookies(user_id) or {}
+        if cookie_id_filter:
+            if cookie_id_filter not in user_cookies:
+                raise HTTPException(status_code=403, detail="无权同步该账号订单")
+            target_cookie_ids = [cookie_id_filter]
+        else:
+            target_cookie_ids = list(user_cookies.keys())
+
+        if not target_cookie_ids:
+            return {
+                "success": True,
+                "message": "当前用户暂无可同步账号",
+                "data": {
+                    "total_accounts": 0,
+                    "synced_accounts": 0,
+                    "skipped_accounts": 0,
+                    "processed_orders": 0,
+                    "success_orders": 0,
+                    "failed_orders": 0,
+                    "days": days,
+                    "results": []
+                }
+            }
+
+        results = []
+        total_processed = 0
+        total_success = 0
+        total_failed = 0
+        total_discovered = 0
+        total_new = 0
+        synced_accounts = 0
+        skipped_accounts = 0
+
+        def _is_success_ret(response_json: Dict[str, Any]) -> bool:
+            ret_list = response_json.get('ret')
+            if not isinstance(ret_list, list):
+                return False
+            return any('SUCCESS' in str(ret).upper() for ret in ret_list)
+
+        def _parse_int(value: Any, default: int = 0) -> int:
+            try:
+                return int(str(value).strip())
+            except (TypeError, ValueError):
+                return default
+
+        def _safe_json_dumps(value: Any) -> str:
+            try:
+                return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+            except Exception:
+                return str(value or '')
+
+        def _extract_cookie_string(cookie_id: str, xianyu_instance: Any) -> str:
+            cookie_string = str(getattr(xianyu_instance, 'cookies_str', '') or '').strip()
+            if cookie_string:
+                return cookie_string
+            cookie_info = db_manager.get_cookie_details(cookie_id) or {}
+            for key in ('value', 'cookie_value', 'cookie', 'cookies'):
+                raw_value = str(cookie_info.get(key) or '').strip()
+                if raw_value:
+                    return raw_value
+            fallback_cookie = user_cookies.get(cookie_id)
+            return str(fallback_cookie or '').strip()
+
+        def _extract_candidate_dict_values(payload_obj: Any, keys: set, max_depth: int = 5) -> List[str]:
+            matched_values: List[str] = []
+            if max_depth < 0:
+                return matched_values
+            if isinstance(payload_obj, dict):
+                for key, value in payload_obj.items():
+                    key_text = str(key or '').strip().lower()
+                    if key_text in keys and value not in (None, ''):
+                        matched_values.append(str(value).strip())
+                    matched_values.extend(_extract_candidate_dict_values(value, keys, max_depth=max_depth - 1))
+            elif isinstance(payload_obj, list):
+                for item in payload_obj[:30]:
+                    matched_values.extend(_extract_candidate_dict_values(item, keys, max_depth=max_depth - 1))
+            elif isinstance(payload_obj, str):
+                text = payload_obj.strip()
+                if text[:1] in {'{', '['}:
+                    try:
+                        parsed = json.loads(text)
+                    except Exception:
+                        return matched_values
+                    matched_values.extend(_extract_candidate_dict_values(parsed, keys, max_depth=max_depth - 1))
+            return matched_values
+
+        def _extract_item_id_from_text(raw_text: Any) -> Optional[str]:
+            text = str(raw_text or '').strip()
+            if not text:
+                return None
+            candidate_text = unquote(text)
+            patterns = [
+                r'itemId(?:=|:|%3[Dd]|\\u003[dD])\s*"?(\d{6,})',
+                r'item[_-]?id["\']?\s*[:=]\s*"?(\d{6,})',
+            ]
+            for pattern in patterns:
+                match = re.search(pattern, candidate_text)
+                if match:
+                    return match.group(1)
+            return None
+
+        def _extract_item_id(payload_obj: Any) -> Optional[str]:
+            key_candidates = _extract_candidate_dict_values(
+                payload_obj,
+                keys={'itemid', 'item_id', 'item_idstr', 'itemidstr'}
+            )
+            for candidate in key_candidates:
+                item_id = _extract_item_id_from_text(candidate)
+                if item_id:
+                    return item_id
+                if candidate.isdigit() and len(candidate) >= 6:
+                    return candidate
+
+            text = _safe_json_dumps(payload_obj)
+            return _extract_item_id_from_text(text)
+
+        def _extract_order_ids_from_payload(payload_obj: Any, xianyu_instance: Any) -> List[str]:
+            order_ids: List[str] = []
+            seen_ids = set()
+
+            if (
+                xianyu_instance
+                and hasattr(xianyu_instance, '_collect_order_id_candidate_texts')
+                and hasattr(xianyu_instance, '_extract_order_id_from_candidate_text')
+            ):
+                try:
+                    candidates = xianyu_instance._collect_order_id_candidate_texts(payload_obj, root='manual_sync')
+                    for source, candidate_text in candidates:
+                        try:
+                            order_id = xianyu_instance._extract_order_id_from_candidate_text(candidate_text, source=source)
+                        except Exception:
+                            order_id = None
+                        normalized = str(order_id or '').strip()
+                        if normalized and normalized not in seen_ids:
+                            seen_ids.add(normalized)
+                            order_ids.append(normalized)
+                except Exception:
+                    pass
+
+            if not order_ids:
+                text = unquote(_safe_json_dumps(payload_obj))
+                fallback_patterns = [
+                    r'orderId(?:=|:|%3[Dd]|\\u003[dD])\s*"?(\d{10,})',
+                    r'bizOrderId["\']?\s*[:=]\s*"?(\d{10,})',
+                    r'order[_-]?id["\']?\s*[:=]\s*"?(\d{10,})',
+                    r'updateKey["\']?\s*[:=]\s*["\']([^"\']+)',
+                ]
+                for pattern in fallback_patterns:
+                    for match in re.findall(pattern, text):
+                        if isinstance(match, tuple):
+                            match = next((part for part in match if part), '')
+                        candidate = str(match or '').strip()
+                        if 'trade_' in candidate and ':' in candidate:
+                            trade_match = re.search(r'\d{16,}', candidate)
+                            if trade_match:
+                                candidate = trade_match.group(0)
+                        if candidate.isdigit() and len(candidate) >= 10 and candidate not in seen_ids:
+                            seen_ids.add(candidate)
+                            order_ids.append(candidate)
+            return order_ids
+
+        def _extract_sessions(response_json: Dict[str, Any]) -> List[Dict[str, Any]]:
+            data = response_json.get('data')
+            if isinstance(data, str):
+                try:
+                    data = json.loads(data)
+                except Exception:
+                    data = None
+
+            if isinstance(data, dict):
+                for key in ('sessions', 'sessionList', 'list'):
+                    value = data.get(key)
+                    if isinstance(value, list):
+                        return [item for item in value if isinstance(item, dict)]
+
+            sessions: List[Dict[str, Any]] = []
+
+            def walk(node: Any, depth: int = 0):
+                if depth > 6 or sessions:
+                    return
+                if isinstance(node, dict):
+                    for value in node.values():
+                        walk(value, depth + 1)
+                        if sessions:
+                            return
+                elif isinstance(node, list):
+                    dict_items = [item for item in node if isinstance(item, dict)]
+                    if dict_items:
+                        has_session_shape = any(
+                            ('sessionId' in item)
+                            or ('summary' in item)
+                            or ('message' in item and isinstance(item.get('message'), dict))
+                            for item in dict_items
+                        )
+                        if has_session_shape:
+                            sessions.extend(dict_items)
+                            return
+                    for item in node[:40]:
+                        walk(item, depth + 1)
+                        if sessions:
+                            return
+
+            walk(response_json)
+            return sessions
+
+        def _extract_messages(response_json: Dict[str, Any]) -> List[Dict[str, Any]]:
+            data = response_json.get('data')
+            if isinstance(data, str):
+                try:
+                    data = json.loads(data)
+                except Exception:
+                    data = None
+
+            if isinstance(data, dict):
+                for key in ('messages', 'messageList', 'msgs', 'list'):
+                    value = data.get(key)
+                    if isinstance(value, list):
+                        return [item for item in value if isinstance(item, dict)]
+
+            messages: List[Dict[str, Any]] = []
+
+            def walk(node: Any, depth: int = 0):
+                if depth > 8:
+                    return
+                if isinstance(node, dict):
+                    for value in node.values():
+                        walk(value, depth + 1)
+                elif isinstance(node, list):
+                    dict_items = [item for item in node if isinstance(item, dict)]
+                    if dict_items and any(
+                        any(k in item for k in ('updateKey', 'reminderUrl', 'targetUrl', 'content'))
+                        for item in dict_items
+                    ):
+                        messages.extend(dict_items)
+                    for item in node[:60]:
+                        walk(item, depth + 1)
+
+            walk(response_json)
+            return messages
+
+        def _to_timestamp_ms(raw_value: Any) -> Optional[int]:
+            if raw_value is None:
+                return None
+
+            numeric_value: Optional[float] = None
+            if isinstance(raw_value, (int, float)):
+                numeric_value = float(raw_value)
+            else:
+                text = str(raw_value).strip()
+                if not text:
+                    return None
+                if re.fullmatch(r'\d+(?:\.\d+)?', text):
+                    try:
+                        numeric_value = float(text)
+                    except Exception:
+                        numeric_value = None
+                else:
+                    normalized_text = text.replace('Z', '+00:00')
+                    try:
+                        parsed_dt = datetime.fromisoformat(normalized_text)
+                        return int(parsed_dt.timestamp() * 1000)
+                    except Exception:
+                        return None
+
+            if numeric_value is None or numeric_value <= 0:
+                return None
+
+            # 微秒/毫秒/秒三种常见时间戳兜底
+            if numeric_value > 10_000_000_000_000:
+                return int(numeric_value / 1000)
+            if numeric_value > 10_000_000_000:
+                return int(numeric_value)
+            if numeric_value > 1_000_000_000:
+                return int(numeric_value * 1000)
+            return None
+
+        def _extract_timestamp_ms(payload_obj: Any) -> Optional[int]:
+            time_key_candidates = _extract_candidate_dict_values(
+                payload_obj,
+                keys={
+                    'timestamp', 'time', 'msgtime', 'sendtime', 'createtime', 'createdat',
+                    'updatetime', 'updateat', 'modifiedtime', 'lastmodifiedtime',
+                    'gmtcreate', 'gmtmodified'
+                }
+            )
+            for candidate in time_key_candidates:
+                ts_ms = _to_timestamp_ms(candidate)
+                if ts_ms:
+                    return ts_ms
+            return None
+
+        async def _call_mtop_api(
+            *,
+            api_name: str,
+            api_version: str,
+            payload_obj: Dict[str, Any],
+            cookie_string: str,
+            proxy_url: Optional[str] = None
+        ) -> Tuple[Dict[str, Any], str, Optional[str]]:
+            cookie_string = str(cookie_string or '').strip()
+            if not cookie_string:
+                return {}, cookie_string, "cookie为空"
+
+            cookies_map = trans_cookies(cookie_string)
+            if '_m_h5_tk' not in cookies_map:
+                fallback_cookie_map: Dict[str, str] = {}
+                for cookie_part in cookie_string.split(';'):
+                    if '=' not in cookie_part:
+                        continue
+                    key, value = cookie_part.split('=', 1)
+                    key = key.strip()
+                    if key:
+                        fallback_cookie_map[key] = value.strip()
+                if fallback_cookie_map:
+                    cookies_map = fallback_cookie_map
+            token = str(cookies_map.get('_m_h5_tk') or '').split('_')[0]
+            if not token:
+                return {}, cookie_string, "cookie缺少_m_h5_tk"
+
+            params = {
+                'jsv': '2.7.2',
+                'appKey': '34839810',
+                't': str(int(time.time() * 1000)),
+                'sign': '',
+                'v': api_version,
+                'type': 'originaljson',
+                'accountSite': 'xianyu',
+                'dataType': 'json',
+                'timeout': '20000',
+                'api': api_name,
+                'sessionOption': 'AutoLoginOnly',
+            }
+            data_val = _safe_json_dumps(payload_obj)
+            params['sign'] = generate_sign(params['t'], token, data_val)
+            api_url = f'https://h5api.m.goofish.com/h5/{api_name}/{api_version}/'
+            headers = {
+                'accept': 'application/json',
+                'content-type': 'application/x-www-form-urlencoded',
+                'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                              '(KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36',
+                'origin': 'https://www.goofish.com',
+                'referer': 'https://www.goofish.com/',
+                'cookie': cookie_string,
+            }
+
+            timeout_obj = aiohttp.ClientTimeout(total=20)
+            updated_cookie_string = cookie_string
+            try:
+                async with aiohttp.ClientSession(headers=headers, timeout=timeout_obj) as session:
+                    async with session.post(
+                        api_url,
+                        params=params,
+                        data={'data': data_val},
+                        proxy=proxy_url
+                    ) as response:
+                        try:
+                            response_json = await response.json(content_type=None)
+                        except Exception:
+                            response_text = await response.text()
+                            return {}, updated_cookie_string, f"响应解析失败: HTTP {response.status}, body={response_text[:200]}"
+
+                        try:
+                            set_cookie_headers = response.headers.getall('set-cookie', [])
+                        except Exception:
+                            set_cookie_headers = []
+
+                        if set_cookie_headers:
+                            for cookie_item in set_cookie_headers:
+                                if '=' not in cookie_item:
+                                    continue
+                                cookie_pair = cookie_item.split(';', 1)[0]
+                                name, value = cookie_pair.split('=', 1)
+                                if name.strip():
+                                    cookies_map[name.strip()] = value.strip()
+                            updated_cookie_string = '; '.join([f'{k}={v}' for k, v in cookies_map.items()])
+
+                        return response_json if isinstance(response_json, dict) else {}, updated_cookie_string, None
+            except Exception as request_error:
+                return {}, updated_cookie_string, str(request_error)
+
+        for cookie_id in target_cookie_ids:
+            xianyu_instance = cookie_manager.manager.get_xianyu_instance(cookie_id) if cookie_manager.manager else None
+            if not xianyu_instance:
+                skipped_accounts += 1
+                results.append({
+                    "cookie_id": cookie_id,
+                    "success": False,
+                    "message": "账号未运行，已跳过",
+                    "processed_orders": 0,
+                    "success_orders": 0,
+                    "failed_orders": 0,
+                })
+                continue
+
+            synced_accounts += 1
+            account_processed = 0
+            account_success = 0
+            account_failed = 0
+            account_discovered = 0
+            account_new = 0
+            processed_order_ids = set()
+            discovered_order_ids = set()
+            cookie_string = _extract_cookie_string(cookie_id, xianyu_instance)
+            current_proxy_url = getattr(xianyu_instance, '_http_proxy_url', None)
+
+            orders = db_manager.get_orders_by_cookie(
+                cookie_id,
+                limit=max(limit * 3, 60),
+                days=days
+            ) or []
+
+            def _priority(order: Dict[str, Any]) -> int:
+                status = str(order.get('order_status') or '').strip()
+                if status in ('processing', 'pending_payment', 'pending_ship', 'unknown'):
+                    return 0
+                return 1
+
+            orders.sort(key=lambda order: str(order.get('created_at') or ''), reverse=True)
+            orders.sort(key=_priority)
+            orders_to_sync = orders[:limit]
+
+            for order in orders_to_sync:
+                order_id = str(order.get('order_id') or '').strip()
+                if not order_id:
+                    continue
+                if order_id in processed_order_ids:
+                    continue
+                account_processed += 1
+                total_processed += 1
+                processed_order_ids.add(order_id)
+
+                try:
+                    result = await xianyu_instance.fetch_order_detail_info(
+                        order_id=order_id,
+                        item_id=order.get('item_id'),
+                        buyer_id=order.get('buyer_id'),
+                        sid=order.get('sid'),
+                        force_refresh=True
+                    )
+                    if result:
+                        account_success += 1
+                        total_success += 1
+                        try:
+                            publish_order_update_event(order_id, source='manual_sync_recent')
+                        except Exception:
+                            pass
+                    else:
+                        account_failed += 1
+                        total_failed += 1
+                except Exception:
+                    account_failed += 1
+                    total_failed += 1
+
+            session_payload = {
+                "sessionTypes": "[1]",
+                "fetchNum": session_fetch_num,
+                "includeLastMessage": True
+            }
+            session_json, updated_cookie_string, session_error = await _call_mtop_api(
+                api_name='mtop.taobao.idlemessage.pc.session.sync',
+                api_version='3.0',
+                payload_obj=session_payload,
+                cookie_string=cookie_string,
+                proxy_url=current_proxy_url,
+            )
+            if updated_cookie_string and updated_cookie_string != cookie_string:
+                cookie_string = updated_cookie_string
+                try:
+                    xianyu_instance.cookies_str = updated_cookie_string
+                    xianyu_instance.cookies = trans_cookies(updated_cookie_string)
+                except Exception:
+                    pass
+
+            sessions = []
+            if session_error:
+                log_with_user('warning', f"主动同步会话失败: cookie={cookie_id}, error={session_error}", current_user)
+            elif _is_success_ret(session_json):
+                sessions = _extract_sessions(session_json)
+            else:
+                ret_info = session_json.get('ret') if isinstance(session_json, dict) else None
+                log_with_user('warning', f"主动同步会话返回异常: cookie={cookie_id}, ret={ret_info}", current_user)
+
+            for session in sessions[:discover_limit]:
+                session_id = str(
+                    session.get('sessionId')
+                    or session.get('id')
+                    or session.get('session_id')
+                    or ''
+                ).strip()
+                if not session_id:
+                    continue
+                session_ts_ms = _extract_timestamp_ms(session)
+                if cutoff_ts_ms and session_ts_ms and session_ts_ms < cutoff_ts_ms:
+                    continue
+
+                summary = session.get('summary')
+                if not isinstance(summary, dict):
+                    summary = ((session.get('message') or {}).get('summary') if isinstance(session.get('message'), dict) else {}) or {}
+                message_version = _parse_int(summary.get('version'), default=0)
+                session_item_id = _extract_item_id(session) or ''
+                session_sid = session_id if '@' in session_id else f"{session_id}@goofish"
+                buyer_id_candidates = _extract_candidate_dict_values(
+                    session,
+                    keys={'targetuserid', 'senderuserid', 'buyerid', 'userid', 'receiverid', 'touserid'}
+                )
+                session_buyer_id = next((value for value in buyer_id_candidates if value), None)
+                buyer_nick_candidates = _extract_candidate_dict_values(
+                    session,
+                    keys={'targetnick', 'sendernick', 'buyernick', 'nickname', 'nick', 'displayname'}
+                )
+                session_buyer_nick = next((value for value in buyer_nick_candidates if value), None)
+
+                message_req_payload = {
+                    "req": _safe_json_dumps({
+                        "type": 1,
+                        "fetchs": message_fetch_num,
+                        "sessionId": session_id,
+                        "version": message_version,
+                        "start": 0,
+                        "includeRequestMsg": True
+                    })
+                }
+                message_json, updated_cookie_string, message_error = await _call_mtop_api(
+                    api_name='mtop.taobao.idlemessage.pc.message.sync',
+                    api_version='1.0',
+                    payload_obj=message_req_payload,
+                    cookie_string=cookie_string,
+                    proxy_url=current_proxy_url,
+                )
+                if updated_cookie_string and updated_cookie_string != cookie_string:
+                    cookie_string = updated_cookie_string
+                    try:
+                        xianyu_instance.cookies_str = updated_cookie_string
+                        xianyu_instance.cookies = trans_cookies(updated_cookie_string)
+                    except Exception:
+                        pass
+
+                if message_error:
+                    continue
+                if not _is_success_ret(message_json):
+                    continue
+
+                messages = _extract_messages(message_json)
+                if not messages:
+                    continue
+
+                for message_item in messages:
+                    message_ts_ms = _extract_timestamp_ms(message_item) or session_ts_ms
+                    if cutoff_ts_ms and message_ts_ms and message_ts_ms < cutoff_ts_ms:
+                        continue
+                    discovered_ids = _extract_order_ids_from_payload(
+                        {"session": session, "message": message_item},
+                        xianyu_instance=xianyu_instance
+                    )
+                    if not discovered_ids:
+                        continue
+
+                    message_item_id = _extract_item_id(message_item) or session_item_id
+                    buyer_id_candidates = _extract_candidate_dict_values(
+                        message_item,
+                        keys={'senderuserid', 'buyerid', 'userid', 'receiverid', 'touserid'}
+                    )
+                    message_buyer_id = next((value for value in buyer_id_candidates if value), None) or session_buyer_id
+                    buyer_nick_candidates = _extract_candidate_dict_values(
+                        message_item,
+                        keys={'sendernick', 'buyernick', 'nickname', 'nick', 'displayname'}
+                    )
+                    message_buyer_nick = next((value for value in buyer_nick_candidates if value), None) or session_buyer_nick
+
+                    for order_id in discovered_ids:
+                        normalized_order_id = str(order_id or '').strip()
+                        if not normalized_order_id:
+                            continue
+                        if normalized_order_id in discovered_order_ids:
+                            continue
+
+                        existing_order = db_manager.get_order_by_id(normalized_order_id)
+                        if existing_order and str(existing_order.get('cookie_id') or '').strip() not in {'', str(cookie_id)}:
+                            continue
+
+                        discovered_order_ids.add(normalized_order_id)
+                        account_discovered += 1
+                        total_discovered += 1
+
+                        if not existing_order:
+                            account_new += 1
+                            total_new += 1
+                            if hasattr(xianyu_instance, '_preload_basic_order_info'):
+                                try:
+                                    xianyu_instance._preload_basic_order_info(
+                                        normalized_order_id,
+                                        item_id=message_item_id,
+                                        buyer_id=message_buyer_id,
+                                        sid=session_sid,
+                                        buyer_nick=message_buyer_nick
+                                    )
+                                except Exception:
+                                    db_manager.insert_or_update_order(
+                                        order_id=normalized_order_id,
+                                        item_id=message_item_id,
+                                        buyer_id=message_buyer_id,
+                                        buyer_nick=message_buyer_nick,
+                                        sid=session_sid,
+                                        cookie_id=cookie_id,
+                                        order_status='processing'
+                                    )
+                            else:
+                                db_manager.insert_or_update_order(
+                                    order_id=normalized_order_id,
+                                    item_id=message_item_id,
+                                    buyer_id=message_buyer_id,
+                                    buyer_nick=message_buyer_nick,
+                                    sid=session_sid,
+                                    cookie_id=cookie_id,
+                                    order_status='processing'
+                                )
+
+                        if normalized_order_id in processed_order_ids:
+                            continue
+
+                        account_processed += 1
+                        total_processed += 1
+                        processed_order_ids.add(normalized_order_id)
+
+                        detail_item_id = message_item_id or (existing_order or {}).get('item_id')
+                        detail_buyer_id = message_buyer_id or (existing_order or {}).get('buyer_id')
+                        detail_sid = session_sid or (existing_order or {}).get('sid')
+                        detail_buyer_nick = message_buyer_nick or (existing_order or {}).get('buyer_nick')
+
+                        try:
+                            detail_result = await xianyu_instance.fetch_order_detail_info(
+                                order_id=normalized_order_id,
+                                item_id=detail_item_id,
+                                buyer_id=detail_buyer_id,
+                                sid=detail_sid,
+                                force_refresh=True,
+                                buyer_nick=detail_buyer_nick
+                            )
+                            if detail_result:
+                                account_success += 1
+                                total_success += 1
+                                try:
+                                    publish_order_update_event(normalized_order_id, source='manual_sync_recent_discovery')
+                                except Exception:
+                                    pass
+                            else:
+                                account_failed += 1
+                                total_failed += 1
+                        except Exception:
+                            account_failed += 1
+                            total_failed += 1
+
+            results.append({
+                "cookie_id": cookie_id,
+                "success": True,
+                "message": f"已同步 {account_success}/{account_processed} 条订单，发现 {account_discovered} 条新线索（新入库 {account_new} 条）",
+                "processed_orders": account_processed,
+                "success_orders": account_success,
+                "failed_orders": account_failed,
+                "discovered_orders": account_discovered,
+                "new_orders": account_new,
+                "days": days,
+            })
+
+        return {
+            "success": True,
+            "message": f"同步完成：成功 {total_success} 条，失败 {total_failed} 条，发现 {total_discovered} 条订单线索（新入库 {total_new} 条）",
+            "data": {
+                "total_accounts": len(target_cookie_ids),
+                "synced_accounts": synced_accounts,
+                "skipped_accounts": skipped_accounts,
+                "processed_orders": total_processed,
+                "success_orders": total_success,
+                "failed_orders": total_failed,
+                "discovered_orders": total_discovered,
+                "new_orders": total_new,
+                "days": days,
+                "results": results
+            }
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"主动同步最近订单失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=f"主动同步最近订单失败: {str(e)}")
 
 
 @app.get('/api/orders/stream')
@@ -8030,6 +10365,148 @@ def stream_user_orders(current_user: Dict[str, Any] = Depends(get_current_user))
             'X-Accel-Buffering': 'no',
         }
     )
+
+
+@app.get('/api/orders/{order_id}/proxy-info')
+def get_order_proxy_infos(order_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取指定订单的代拍信息时间线（只读）"""
+    try:
+        from db_manager import db_manager
+
+        user_id = current_user['user_id']
+        order = db_manager.get_order_by_id(order_id)
+        if not order:
+            raise HTTPException(status_code=404, detail="订单不存在")
+
+        cookie_id = order.get('cookie_id')
+        cookie_info = db_manager.get_cookie_details(cookie_id) if cookie_id else None
+        if not cookie_info or cookie_info.get('user_id') != user_id:
+            raise HTTPException(status_code=403, detail="无权查看此订单")
+
+        records = db_manager.get_order_proxy_infos(order_id=order_id, user_id=user_id, limit=200)
+        return {
+            "success": True,
+            "order_id": order_id,
+            "count": len(records),
+            "data": records,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"查询订单代拍信息失败: order_id={order_id}, error={str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=f"查询订单代拍信息失败: {str(e)}")
+
+
+@app.get('/api/proxy-info/recent')
+def get_recent_proxy_infos(
+    limit: int = Query(default=20, ge=1, le=50),
+    cookie_id: str = Query(default=""),
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """获取当前用户最近代拍信息记录（只读）"""
+    try:
+        from db_manager import db_manager
+
+        user_id = current_user['user_id']
+        cookie_id = str(cookie_id or "").strip()
+        if cookie_id:
+            user_cookies = db_manager.get_all_cookies(user_id) or {}
+            if cookie_id not in user_cookies:
+                raise HTTPException(status_code=403, detail="无权访问该 cookie_id")
+
+        records = db_manager.get_recent_order_proxy_infos(user_id=user_id, limit=limit, cookie_id=cookie_id or None)
+        return {
+            "success": True,
+            "total": len(records),
+            "data": records,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"查询最近代拍信息失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=f"查询最近代拍信息失败: {str(e)}")
+
+
+@app.get('/api/proxy-info/keywords')
+def get_proxy_capture_keywords(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取当前用户的代拍采集关键词配置。"""
+    try:
+        user_id = int(current_user['user_id'])
+        setting = db_manager.get_user_setting(user_id, 'proxy_capture_keywords')
+        customized_keywords = normalize_proxy_capture_keywords(setting.get('value')) if setting else []
+        using_customized = len(customized_keywords) > 0
+        effective_keywords = list(customized_keywords)
+        return {
+            "success": True,
+            "keywords": effective_keywords,
+            "customized": using_customized,
+            "default_keywords": [],
+            "max_keywords": PROXY_CAPTURE_MAX_KEYWORDS,
+            "max_keyword_length": PROXY_CAPTURE_KEYWORD_MAX_LEN,
+        }
+    except Exception as e:
+        log_with_user('error', f"查询代拍关键词配置失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=f"查询代拍关键词配置失败: {str(e)}")
+
+
+@app.put('/api/proxy-info/keywords')
+def update_proxy_capture_keywords(payload: Dict[str, Any], current_user: Dict[str, Any] = Depends(get_current_user)):
+    """更新当前用户的代拍采集关键词配置。"""
+    try:
+        from XianyuAutoAsync import XianyuLive
+        user_id = int(current_user['user_id'])
+        use_default = bool(payload.get('use_default', False))
+        if use_default:
+            saved = db_manager.set_user_setting(
+                user_id=user_id,
+                key='proxy_capture_keywords',
+                value='',
+                description='付款后代拍信息采集关键词（空值=不采集）',
+            )
+            if not saved:
+                raise HTTPException(status_code=500, detail='清空代拍关键词配置失败')
+            try:
+                XianyuLive.invalidate_proxy_keyword_cache(user_id=user_id)
+            except Exception:
+                pass
+            return {
+                "success": True,
+                "keywords": [],
+                "customized": False,
+                "message": "已清空关键词，代拍采集已暂停",
+            }
+
+        if 'keywords' not in payload:
+            raise HTTPException(status_code=400, detail='缺少 keywords 字段')
+
+        keywords = normalize_proxy_capture_keywords(payload.get('keywords'))
+        if not keywords:
+            raise HTTPException(status_code=400, detail='关键词不能为空，请至少填写1个关键词')
+
+        saved = db_manager.set_user_setting(
+            user_id=user_id,
+            key='proxy_capture_keywords',
+            value=json.dumps(keywords, ensure_ascii=False),
+            description='付款后代拍信息采集关键词（JSON数组）',
+        )
+        if not saved:
+            raise HTTPException(status_code=500, detail='保存代拍关键词配置失败')
+        try:
+            XianyuLive.invalidate_proxy_keyword_cache(user_id=user_id)
+        except Exception:
+            pass
+
+        return {
+            "success": True,
+            "keywords": keywords,
+            "customized": True,
+            "message": f"保存成功，共 {len(keywords)} 个关键词",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"更新代拍关键词配置失败: {str(e)}", current_user)
+        raise HTTPException(status_code=500, detail=f"更新代拍关键词配置失败: {str(e)}")
 
 
 @app.delete('/api/orders/{order_id}')
@@ -8502,8 +10979,110 @@ async def refresh_order_status(order_id: str, current_user: Dict[str, Any] = Dep
 
 # ==================== 自动更新接口 ====================
 
-from auto_updater import get_updater, UpdateStatus, init_updater
+from auto_updater import get_updater, AutoUpdater
 from pydantic import BaseModel as PydanticBaseModel
+
+UPDATE_SOURCE_REPO_URL_KEY = "update_github_repo_url"
+UPDATE_SOURCE_TOKEN_KEY = "update_github_token"
+UPDATE_SOURCE_SAMPLE_URL = "https://github.com/GuDong2003/xianyu-auto-reply-fix"
+
+
+def _build_default_update_source() -> Dict[str, str]:
+    owner = AutoUpdater.DEFAULT_GITHUB_OWNER
+    repo = AutoUpdater.DEFAULT_GITHUB_REPO
+    return {
+        "github_owner": owner,
+        "github_repo": repo,
+        "normalized_repo_url": f"https://github.com/{owner}/{repo}",
+    }
+
+
+def _parse_update_repo_url(repo_url: str) -> Dict[str, str]:
+    raw_value = str(repo_url or "").strip()
+    if not raw_value:
+        return _build_default_update_source()
+
+    value = raw_value.strip()
+    if value.startswith(("http://", "https://")):
+        parsed = urlparse(value)
+        netloc = (parsed.netloc or "").lower()
+        if netloc not in {"github.com", "www.github.com"}:
+            raise ValueError("更新源地址必须是 github.com 仓库地址")
+        parts = [part for part in (parsed.path or "").split("/") if part]
+    else:
+        normalized_text = re.sub(r"^https?://", "", value, flags=re.IGNORECASE)
+        normalized_text = re.sub(r"^www\.", "", normalized_text, flags=re.IGNORECASE)
+        if normalized_text.lower().startswith("github.com/"):
+            normalized_text = normalized_text[len("github.com/"):]
+        parts = [part for part in normalized_text.split("/") if part]
+
+    if len(parts) < 2:
+        raise ValueError("更新源格式不正确，请使用 OWNER/REPO 或 https://github.com/OWNER/REPO")
+
+    owner = parts[0].strip()
+    repo = parts[1].strip()
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+
+    if not owner or not repo:
+        raise ValueError("更新源缺少 owner 或 repo")
+
+    pattern = re.compile(r"^[A-Za-z0-9_.-]+$")
+    if not pattern.match(owner) or not pattern.match(repo):
+        raise ValueError("更新源仅支持字母、数字、点、下划线、短横线")
+
+    return {
+        "github_owner": owner,
+        "github_repo": repo,
+        "normalized_repo_url": f"https://github.com/{owner}/{repo}",
+    }
+
+
+def _get_update_source_config() -> Dict[str, Any]:
+    raw_repo_url = str(db_manager.get_system_setting(UPDATE_SOURCE_REPO_URL_KEY) or "").strip()
+    raw_token = str(db_manager.get_system_setting(UPDATE_SOURCE_TOKEN_KEY) or "").strip()
+
+    parse_warning = ""
+    try:
+        parsed = _parse_update_repo_url(raw_repo_url)
+    except ValueError as exc:
+        parsed = _build_default_update_source()
+        parse_warning = f"更新源配置无效，已回退默认仓库: {exc}"
+
+    return {
+        "raw_repo_url": raw_repo_url,
+        "github_token": raw_token,
+        "sample_repo_url": UPDATE_SOURCE_SAMPLE_URL,
+        "parse_warning": parse_warning,
+        **parsed,
+    }
+
+
+def _get_configured_updater() -> Tuple[Any, Dict[str, Any]]:
+    source = _get_update_source_config()
+    updater = get_updater()
+
+    should_update_source = (
+        updater.github_owner != source["github_owner"]
+        or updater.github_repo != source["github_repo"]
+        or (updater.github_token or "").strip() != source["github_token"]
+    )
+    if should_update_source:
+        updater.github_owner = source["github_owner"]
+        updater.github_repo = source["github_repo"]
+        updater.github_token = source["github_token"]
+        updater.update_server = f"{source['github_owner']}/{source['github_repo']}"
+        logger.info(
+            f"自动更新源已切换为: {source['github_owner']}/{source['github_repo']}"
+        )
+
+    return updater, source
+
+
+class UpdateSourceConfigIn(PydanticBaseModel):
+    repo_url: Optional[str] = ""
+    github_token: Optional[str] = ""
+
 
 class UpdateCheckResponse(PydanticBaseModel):
     """更新检查响应"""
@@ -8539,6 +11118,81 @@ class UpdateResultResponse(PydanticBaseModel):
     new_version: str = ""
 
 
+@app.get('/api/update/source-config')
+def get_update_source_config(current_user: Dict[str, Any] = Depends(require_admin)):
+    """获取自动更新源配置（仅管理员）"""
+    source = _get_update_source_config()
+    return {
+        "success": True,
+        "data": {
+            "repo_url": source["raw_repo_url"] or source["normalized_repo_url"],
+            "normalized_repo_url": source["normalized_repo_url"],
+            "github_owner": source["github_owner"],
+            "github_repo": source["github_repo"],
+            "has_token": bool(source["github_token"]),
+            "sample_repo_url": source["sample_repo_url"],
+            "parse_warning": source["parse_warning"],
+        }
+    }
+
+
+@app.put('/api/update/source-config')
+def update_update_source_config(
+    payload: UpdateSourceConfigIn,
+    current_user: Dict[str, Any] = Depends(require_admin)
+):
+    """更新自动更新源配置（仅管理员）"""
+    try:
+        repo_url = str(payload.repo_url or "").strip()
+        fields_set = getattr(payload, "__fields_set__", set())
+        if "github_token" in fields_set:
+            github_token = str(payload.github_token or "").strip()
+        else:
+            github_token = str(db_manager.get_system_setting(UPDATE_SOURCE_TOKEN_KEY) or "").strip()
+
+        # 非空时严格校验输入格式
+        _parse_update_repo_url(repo_url)
+
+        db_manager.set_system_setting(
+            UPDATE_SOURCE_REPO_URL_KEY,
+            repo_url,
+            "自动更新仓库地址（支持 OWNER/REPO 或 GitHub URL）"
+        )
+        db_manager.set_system_setting(
+            UPDATE_SOURCE_TOKEN_KEY,
+            github_token,
+            "自动更新 GitHub Token（可选）"
+        )
+
+        _, source = _get_configured_updater()
+        log_with_user(
+            "info",
+            f"更新源配置已修改为 {source['github_owner']}/{source['github_repo']}",
+            current_user
+        )
+
+        return {
+            "success": True,
+            "message": "更新源配置已保存",
+            "data": {
+                "repo_url": source["raw_repo_url"] or source["normalized_repo_url"],
+                "normalized_repo_url": source["normalized_repo_url"],
+                "github_owner": source["github_owner"],
+                "github_repo": source["github_repo"],
+                "has_token": bool(source["github_token"]),
+                "sample_repo_url": source["sample_repo_url"],
+                "parse_warning": source["parse_warning"],
+            }
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(f"更新更新源配置失败: {exc}")
+        raise HTTPException(status_code=500, detail=f"更新源保存失败: {exc}")
+
+
 @app.get('/api/update/check')
 async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_user)):
     """
@@ -8547,7 +11201,7 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
     返回更新信息，包括新版本号、更新内容等
     """
     try:
-        updater = get_updater()
+        updater, source = _get_configured_updater()
         manifest = await updater.check_for_updates()
         
         if manifest is None:
@@ -8556,7 +11210,13 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
                 "data": {
                     "has_update": False,
                     "current_version": updater.current_version,
-                    "message": "已是最新版本"
+                    "message": "未检测到可用更新（如长期为空，请在系统设置中检查更新源地址）",
+                    "update_source": {
+                        "repo_url": source["normalized_repo_url"],
+                        "repo": f"{source['github_owner']}/{source['github_repo']}",
+                        "sample_repo_url": source["sample_repo_url"],
+                        "parse_warning": source["parse_warning"],
+                    }
                 }
             }
         
@@ -8571,7 +11231,13 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
                 "data": {
                     "has_update": False,
                     "current_version": updater.current_version,
-                    "message": "已是最新版本"
+                    "message": "已是最新版本",
+                    "update_source": {
+                        "repo_url": source["normalized_repo_url"],
+                        "repo": f"{source['github_owner']}/{source['github_repo']}",
+                        "sample_repo_url": source["sample_repo_url"],
+                        "parse_warning": source["parse_warning"],
+                    }
                 }
             }
         
@@ -8587,6 +11253,12 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
                 "deleted_files_count": len(files_to_delete),
                 "total_size": total_size,
                 "release_date": manifest.release_date,
+                "update_source": {
+                    "repo_url": source["normalized_repo_url"],
+                    "repo": f"{source['github_owner']}/{source['github_repo']}",
+                    "sample_repo_url": source["sample_repo_url"],
+                    "parse_warning": source["parse_warning"],
+                },
                 "files": [
                     {
                         "path": f.path,
@@ -8627,7 +11299,7 @@ async def apply_updates(current_user: Dict[str, Any] = Depends(get_current_user)
         if not current_user.get('is_admin') and current_user.get('username') != 'admin':
             raise HTTPException(status_code=403, detail="只有管理员可以执行更新")
         
-        updater = get_updater()
+        updater, _ = _get_configured_updater()
         
         log_with_user('info', "开始执行自动更新", current_user)
         
@@ -8661,7 +11333,7 @@ async def get_update_progress(current_user: Dict[str, Any] = Depends(get_current
     返回当前更新状态和进度信息
     """
     try:
-        updater = get_updater()
+        updater, _ = _get_configured_updater()
         progress = updater.progress
         
         return {
@@ -8698,7 +11370,7 @@ async def get_local_file_hashes(current_user: Dict[str, Any] = Depends(get_curre
         if current_user.get('username') != 'admin':
             raise HTTPException(status_code=403, detail="只有管理员可以查看文件哈希")
         
-        updater = get_updater()
+        updater, _ = _get_configured_updater()
         hashes = updater.get_local_file_hashes()
         
         return {
@@ -8733,7 +11405,7 @@ async def cleanup_old_backups(days: int = 7, current_user: Dict[str, Any] = Depe
         if current_user.get('username') != 'admin':
             raise HTTPException(status_code=403, detail="只有管理员可以清理备份")
         
-        updater = get_updater()
+        updater, _ = _get_configured_updater()
         updater.cleanup_old_backups(keep_days=days)
         
         log_with_user('info', f"清理了 {days} 天前的备份文件", current_user)
@@ -8765,7 +11437,7 @@ async def get_file_changes(current_user: Dict[str, Any] = Depends(get_current_us
         if current_user.get('username') != 'admin':
             raise HTTPException(status_code=403, detail="只有管理员可以查看文件变化")
         
-        updater = get_updater()
+        updater, _ = _get_configured_updater()
         result = updater.compare_file_hashes()
         
         return {
@@ -8795,7 +11467,7 @@ async def save_current_hashes(current_user: Dict[str, Any] = Depends(get_current
         if current_user.get('username') != 'admin':
             raise HTTPException(status_code=403, detail="只有管理员可以保存哈希清单")
         
-        updater = get_updater()
+        updater, _ = _get_configured_updater()
         updater.save_file_hashes(updater.current_version)
         
         log_with_user('info', "手动保存文件哈希清单", current_user)
@@ -8825,7 +11497,7 @@ async def get_saved_hashes(current_user: Dict[str, Any] = Depends(get_current_us
         if current_user.get('username') != 'admin':
             raise HTTPException(status_code=403, detail="只有管理员可以查看哈希清单")
         
-        updater = get_updater()
+        updater, _ = _get_configured_updater()
         saved_hashes = updater.load_file_hashes()
         
         if saved_hashes is None:

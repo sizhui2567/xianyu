@@ -9,6 +9,7 @@ import string
 import aiohttp
 import io
 import base64
+import re
 from datetime import datetime
 from PIL import Image, ImageDraw, ImageFont
 from typing import List, Tuple, Dict, Optional, Any
@@ -367,6 +368,11 @@ class DBManager:
                 max_discount_percent INTEGER DEFAULT 10,
                 max_discount_amount INTEGER DEFAULT 100,
                 max_bargain_rounds INTEGER DEFAULT 3,
+                kb_enabled BOOLEAN DEFAULT FALSE,
+                kb_top_k INTEGER DEFAULT 3,
+                web_search_enabled BOOLEAN DEFAULT FALSE,
+                web_search_top_k INTEGER DEFAULT 3,
+                web_search_timeout_sec INTEGER DEFAULT 6,
                 custom_prompts TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -418,6 +424,42 @@ class DBManager:
                 last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             ''')
+
+            # 创建AI知识库文档表
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS ai_kb_documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                cookie_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                enabled BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
+            )
+            ''')
+
+            # 创建AI知识库分片表
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS ai_kb_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                cookie_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (doc_id) REFERENCES ai_kb_documents(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
+            )
+            ''')
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_ai_kb_documents_user_cookie ON ai_kb_documents(user_id, cookie_id)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_ai_kb_documents_cookie_updated ON ai_kb_documents(cookie_id, updated_at)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_ai_kb_chunks_user_cookie ON ai_kb_chunks(user_id, cookie_id)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_ai_kb_chunks_doc_index ON ai_kb_chunks(doc_id, chunk_index)")
 
             # 创建卡券表
             cursor.execute('''
@@ -784,6 +826,74 @@ class DBManager:
             )
             ''')
 
+            # 创建咸鱼复刻发布日志表
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS goofish_replicate_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                cookie_id TEXT NOT NULL,
+                source_url TEXT DEFAULT '',
+                source_item_id TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                message TEXT DEFAULT '',
+                target_url TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
+            )
+            ''')
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_goofish_replicate_logs_user_created ON goofish_replicate_logs(user_id, created_at)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_goofish_replicate_logs_status_updated ON goofish_replicate_logs(status, updated_at)")
+
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS order_proxy_infos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                cookie_id TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                item_id TEXT,
+                buyer_id TEXT,
+                buyer_nick TEXT,
+                chat_id TEXT,
+                source_msg_id TEXT,
+                order_status TEXT,
+                raw_text TEXT NOT NULL,
+                keyword_hit INTEGER DEFAULT 1,
+                parsed_account TEXT,
+                parsed_server TEXT,
+                parsed_role TEXT,
+                parsed_contact TEXT,
+                parsed_remark TEXT,
+                fingerprint TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
+            )
+            ''')
+            self._execute_sql(cursor, "CREATE UNIQUE INDEX IF NOT EXISTS idx_order_proxy_infos_fingerprint ON order_proxy_infos(fingerprint)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_order_proxy_infos_user_created ON order_proxy_infos(user_id, created_at)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_order_proxy_infos_order_created ON order_proxy_infos(order_id, created_at)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_order_proxy_infos_cookie_order ON order_proxy_infos(cookie_id, order_id)")
+
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS order_auto_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                cookie_id TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                message_type TEXT NOT NULL,
+                message_text TEXT,
+                source_msg_id TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
+            )
+            ''')
+            self._execute_sql(cursor, "CREATE UNIQUE INDEX IF NOT EXISTS idx_order_auto_messages_unique ON order_auto_messages(cookie_id, order_id, message_type)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_order_auto_messages_user_created ON order_auto_messages(user_id, created_at)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_order_auto_messages_cookie_order ON order_auto_messages(cookie_id, order_id)")
+
             # 创建通知模板表
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS notification_templates (
@@ -880,6 +990,8 @@ Cookie数量: {cookie_count}
             ('registration_enabled', 'true', '是否开启用户注册'),
             ('show_default_login_info', 'true', '是否显示默认登录信息'),
             ('login_captcha_enabled', 'true', '是否开启登录验证码'),
+            ('message_debounce_delay', '3', '消息防抖延迟时间（秒）'),
+            ('message_repeat_reply_seconds', '3600', '同一消息可重复回复间隔（秒）'),
             ('smtp_server', '', 'SMTP服务器地址'),
             ('smtp_port', '587', 'SMTP端口'),
             ('smtp_user', '', 'SMTP登录用户名（发件邮箱）'),
@@ -949,6 +1061,26 @@ Cookie数量: {cookie_count}
                 logger.info("添加ai_reply_settings表的api_type列...")
                 cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN api_type TEXT DEFAULT ''")
                 logger.info("数据库迁移完成：添加api_type列")
+            if 'kb_enabled' not in ai_columns:
+                logger.info("添加ai_reply_settings表的kb_enabled列...")
+                cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN kb_enabled BOOLEAN DEFAULT FALSE")
+                logger.info("数据库迁移完成：添加kb_enabled列")
+            if 'kb_top_k' not in ai_columns:
+                logger.info("添加ai_reply_settings表的kb_top_k列...")
+                cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN kb_top_k INTEGER DEFAULT 3")
+                logger.info("数据库迁移完成：添加kb_top_k列")
+            if 'web_search_enabled' not in ai_columns:
+                logger.info("添加ai_reply_settings表的web_search_enabled列...")
+                cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN web_search_enabled BOOLEAN DEFAULT FALSE")
+                logger.info("数据库迁移完成：添加web_search_enabled列")
+            if 'web_search_top_k' not in ai_columns:
+                logger.info("添加ai_reply_settings表的web_search_top_k列...")
+                cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN web_search_top_k INTEGER DEFAULT 3")
+                logger.info("数据库迁移完成：添加web_search_top_k列")
+            if 'web_search_timeout_sec' not in ai_columns:
+                logger.info("添加ai_reply_settings表的web_search_timeout_sec列...")
+                cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN web_search_timeout_sec INTEGER DEFAULT 6")
+                logger.info("数据库迁移完成：添加web_search_timeout_sec列")
 
             # 检查ai_config_presets表是否存在api_type列
             cursor.execute("PRAGMA table_info(ai_config_presets)")
@@ -957,6 +1089,40 @@ Cookie数量: {cookie_count}
                 logger.info("添加ai_config_presets表的api_type列...")
                 cursor.execute("ALTER TABLE ai_config_presets ADD COLUMN api_type TEXT NOT NULL DEFAULT ''")
                 logger.info("数据库迁移完成：添加ai_config_presets.api_type列")
+
+            # AI知识库表迁移（兼容老库）
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS ai_kb_documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                cookie_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                enabled BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
+            )
+            ''')
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS ai_kb_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                cookie_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (doc_id) REFERENCES ai_kb_documents(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
+            )
+            ''')
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_ai_kb_documents_user_cookie ON ai_kb_documents(user_id, cookie_id)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_ai_kb_documents_cookie_updated ON ai_kb_documents(cookie_id, updated_at)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_ai_kb_chunks_user_cookie ON ai_kb_chunks(user_id, cookie_id)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_ai_kb_chunks_doc_index ON ai_kb_chunks(doc_id, chunk_index)")
 
         except Exception as e:
             logger.error(f"数据库迁移失败: {e}")
@@ -2796,9 +2962,9 @@ Cookie数量: {cookie_count}
                 cursor.execute('''
                 INSERT OR REPLACE INTO ai_reply_settings
                 (cookie_id, ai_enabled, model_name, api_key, base_url, api_type,
-                 max_discount_percent, max_discount_amount, max_bargain_rounds,
-                 custom_prompts, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                 max_discount_percent, max_discount_amount, max_bargain_rounds, kb_enabled, kb_top_k,
+                 web_search_enabled, web_search_top_k, web_search_timeout_sec, custom_prompts, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ''', (
                     cookie_id,
                     settings.get('ai_enabled', False),
@@ -2809,6 +2975,11 @@ Cookie数量: {cookie_count}
                     settings.get('max_discount_percent', 10),
                     settings.get('max_discount_amount', 100),
                     settings.get('max_bargain_rounds', 3),
+                    settings.get('kb_enabled', False),
+                    settings.get('kb_top_k', 3),
+                    settings.get('web_search_enabled', False),
+                    settings.get('web_search_top_k', 3),
+                    settings.get('web_search_timeout_sec', 6),
                     settings.get('custom_prompts', '')
                 ))
                 self.conn.commit()
@@ -2827,7 +2998,7 @@ Cookie数量: {cookie_count}
                 cursor.execute('''
                 SELECT ai_enabled, model_name, api_key, base_url, api_type,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
-                       custom_prompts
+                       kb_enabled, kb_top_k, web_search_enabled, web_search_top_k, web_search_timeout_sec, custom_prompts
                 FROM ai_reply_settings WHERE cookie_id = ?
                 ''', (cookie_id,))
 
@@ -2842,7 +3013,12 @@ Cookie数量: {cookie_count}
                         'max_discount_percent': result[5],
                         'max_discount_amount': result[6],
                         'max_bargain_rounds': result[7],
-                        'custom_prompts': result[8]
+                        'kb_enabled': bool(result[8]),
+                        'kb_top_k': result[9] or 3,
+                        'web_search_enabled': bool(result[10]),
+                        'web_search_top_k': result[11] or 3,
+                        'web_search_timeout_sec': result[12] or 6,
+                        'custom_prompts': result[13]
                     }
                 else:
                     # 返回默认设置
@@ -2855,6 +3031,11 @@ Cookie数量: {cookie_count}
                         'max_discount_percent': 10,
                         'max_discount_amount': 100,
                         'max_bargain_rounds': 3,
+                        'kb_enabled': False,
+                        'kb_top_k': 3,
+                        'web_search_enabled': False,
+                        'web_search_top_k': 3,
+                        'web_search_timeout_sec': 6,
                         'custom_prompts': ''
                     }
             except Exception as e:
@@ -2868,6 +3049,11 @@ Cookie数量: {cookie_count}
                     'max_discount_percent': 10,
                     'max_discount_amount': 100,
                     'max_bargain_rounds': 3,
+                    'kb_enabled': False,
+                    'kb_top_k': 3,
+                    'web_search_enabled': False,
+                    'web_search_top_k': 3,
+                    'web_search_timeout_sec': 6,
                     'custom_prompts': ''
                 }
 
@@ -2879,7 +3065,7 @@ Cookie数量: {cookie_count}
                 cursor.execute('''
                 SELECT cookie_id, ai_enabled, model_name, api_key, base_url, api_type,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
-                       custom_prompts
+                       kb_enabled, kb_top_k, web_search_enabled, web_search_top_k, web_search_timeout_sec, custom_prompts
                 FROM ai_reply_settings
                 ''')
 
@@ -2895,13 +3081,230 @@ Cookie数量: {cookie_count}
                         'max_discount_percent': row[6],
                         'max_discount_amount': row[7],
                         'max_bargain_rounds': row[8],
-                        'custom_prompts': row[9]
+                        'kb_enabled': bool(row[9]),
+                        'kb_top_k': row[10] or 3,
+                        'web_search_enabled': bool(row[11]),
+                        'web_search_top_k': row[12] or 3,
+                        'web_search_timeout_sec': row[13] or 6,
+                        'custom_prompts': row[14]
                     }
 
                 return result
             except Exception as e:
                 logger.error(f"获取所有AI回复设置失败: {e}")
                 return {}
+
+    def _split_kb_text(self, text: str, chunk_size: int = 500, overlap: int = 80) -> List[str]:
+        """按固定窗口切分知识库文本。"""
+        content = (text or '').strip()
+        if not content:
+            return []
+
+        content = re.sub(r'\r\n?', '\n', content)
+        size = max(100, int(chunk_size))
+        safe_overlap = max(0, min(int(overlap), size // 2))
+        chunks: List[str] = []
+        start = 0
+        text_len = len(content)
+
+        while start < text_len:
+            end = min(text_len, start + size)
+            chunk = content[start:end].strip()
+            if chunk:
+                chunks.append(chunk)
+            if end >= text_len:
+                break
+            start = max(end - safe_overlap, start + 1)
+
+        return chunks
+
+    def _tokenize_kb_query(self, query: str) -> List[str]:
+        """轻量分词：英数字词 + 中文2/3-gram。"""
+        normalized = re.sub(r'\s+', ' ', (query or '').lower()).strip()
+        if not normalized:
+            return []
+
+        tokens: set[str] = set()
+        for token in re.split(r'[^0-9a-z\u4e00-\u9fff]+', normalized):
+            token = token.strip()
+            if len(token) >= 2:
+                tokens.add(token)
+            if re.search(r'[\u4e00-\u9fff]{4,}', token):
+                for n in (2, 3):
+                    for idx in range(0, len(token) - n + 1):
+                        tokens.add(token[idx: idx + n])
+
+        if not tokens and normalized:
+            tokens.add(normalized)
+
+        return sorted(tokens, key=len, reverse=True)[:40]
+
+    def list_ai_kb_documents(self, user_id: int, cookie_id: str, limit: int = 200) -> List[Dict[str, Any]]:
+        """列出某账号的知识库文档。"""
+        with self.lock:
+            try:
+                limit = max(1, min(int(limit), 500))
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    '''
+                    SELECT id, title, content, enabled, created_at, updated_at
+                    FROM ai_kb_documents
+                    WHERE user_id = ? AND cookie_id = ?
+                    ORDER BY updated_at DESC, id DESC
+                    LIMIT ?
+                    ''',
+                    (user_id, cookie_id, limit)
+                )
+                data: List[Dict[str, Any]] = []
+                for row in cursor.fetchall():
+                    content = row[2] or ''
+                    data.append({
+                        'id': row[0],
+                        'title': row[1] or '',
+                        'content': content,
+                        'enabled': bool(row[3]),
+                        'content_length': len(content),
+                        'created_at': row[4],
+                        'updated_at': row[5],
+                    })
+                return data
+            except Exception as e:
+                logger.error(f"获取AI知识库文档失败: {e}")
+                return []
+
+    def upsert_ai_kb_document(
+        self,
+        user_id: int,
+        cookie_id: str,
+        title: str,
+        content: str,
+        enabled: bool = True,
+        doc_id: Optional[int] = None,
+        chunk_size: int = 500,
+        chunk_overlap: int = 80
+    ) -> Optional[int]:
+        """新增或更新AI知识库文档，并重建分片。"""
+        with self.lock:
+            try:
+                clean_title = (title or '').strip()
+                clean_content = (content or '').strip()
+                if not clean_title or not clean_content:
+                    return None
+
+                cursor = self.conn.cursor()
+                if doc_id:
+                    cursor.execute(
+                        '''
+                        UPDATE ai_kb_documents
+                        SET title = ?, content = ?, enabled = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE id = ? AND user_id = ? AND cookie_id = ?
+                        ''',
+                        (clean_title, clean_content, int(bool(enabled)), int(doc_id), user_id, cookie_id)
+                    )
+                    if cursor.rowcount <= 0:
+                        self.conn.rollback()
+                        return None
+                    target_doc_id = int(doc_id)
+                else:
+                    cursor.execute(
+                        '''
+                        INSERT INTO ai_kb_documents (user_id, cookie_id, title, content, enabled)
+                        VALUES (?, ?, ?, ?, ?)
+                        ''',
+                        (user_id, cookie_id, clean_title, clean_content, int(bool(enabled)))
+                    )
+                    target_doc_id = int(cursor.lastrowid)
+
+                cursor.execute(
+                    'DELETE FROM ai_kb_chunks WHERE doc_id = ? AND user_id = ? AND cookie_id = ?',
+                    (target_doc_id, user_id, cookie_id)
+                )
+
+                if enabled:
+                    chunks = self._split_kb_text(clean_content, chunk_size=chunk_size, overlap=chunk_overlap)
+                    for idx, chunk in enumerate(chunks):
+                        cursor.execute(
+                            '''
+                            INSERT INTO ai_kb_chunks (doc_id, user_id, cookie_id, chunk_index, content)
+                            VALUES (?, ?, ?, ?, ?)
+                            ''',
+                            (target_doc_id, user_id, cookie_id, idx, chunk)
+                        )
+
+                self.conn.commit()
+                return target_doc_id
+            except Exception as e:
+                logger.error(f"保存AI知识库文档失败: {e}")
+                self.conn.rollback()
+                return None
+
+    def delete_ai_kb_document(self, user_id: int, cookie_id: str, doc_id: int) -> bool:
+        """删除AI知识库文档。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    'DELETE FROM ai_kb_documents WHERE id = ? AND user_id = ? AND cookie_id = ?',
+                    (int(doc_id), user_id, cookie_id)
+                )
+                self.conn.commit()
+                return cursor.rowcount > 0
+            except Exception as e:
+                logger.error(f"删除AI知识库文档失败: {e}")
+                self.conn.rollback()
+                return False
+
+    def search_ai_kb_chunks(self, user_id: int, cookie_id: str, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
+        """按关键词检索知识库分片（轻量 lexical）。"""
+        with self.lock:
+            try:
+                query_lower = (query or '').strip().lower()
+                if not query_lower:
+                    return []
+                top_k = max(1, min(int(top_k), 10))
+                terms = self._tokenize_kb_query(query_lower)
+                if not terms:
+                    return []
+
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    '''
+                    SELECT c.id, c.doc_id, c.chunk_index, c.content, d.title, d.updated_at
+                    FROM ai_kb_chunks c
+                    INNER JOIN ai_kb_documents d ON c.doc_id = d.id
+                    WHERE c.user_id = ? AND c.cookie_id = ? AND d.enabled = 1
+                    ORDER BY d.updated_at DESC, c.chunk_index ASC
+                    ''',
+                    (user_id, cookie_id)
+                )
+
+                scored: List[Dict[str, Any]] = []
+                for row in cursor.fetchall():
+                    content = row[3] or ''
+                    content_lower = content.lower()
+                    score = 0.0
+                    if query_lower in content_lower:
+                        score += 8.0
+                    for term in terms:
+                        if term in content_lower:
+                            score += 1.5 + min(len(term), 6) * 0.2
+                    if score <= 0:
+                        continue
+                    scored.append({
+                        'chunk_id': row[0],
+                        'doc_id': row[1],
+                        'chunk_index': row[2],
+                        'content': content,
+                        'title': row[4] or '',
+                        'score': round(score, 3),
+                        'updated_at': row[5],
+                    })
+
+                scored.sort(key=lambda item: (item['score'], item['updated_at'], -item['chunk_index']), reverse=True)
+                return scored[:top_k]
+            except Exception as e:
+                logger.error(f"搜索AI知识库分片失败: {e}")
+                return []
 
     # -------------------- AI配置预设操作 --------------------
     def save_ai_config_preset(self, user_id: int, preset_name: str, model_name: str, api_key: str = '', base_url: str = '', api_type: str = '') -> int:
@@ -3582,6 +3985,15 @@ Cookie数量: {cookie_count}
                                 'columns': columns,
                                 'rows': [list(row) for row in rows]
                             }
+
+                    # 备份用户级设置（如代拍采集关键词、通知事件开关等）
+                    self._execute_sql(cursor, "SELECT * FROM user_settings WHERE user_id = ?", (user_id,))
+                    columns = [description[0] for description in cursor.description]
+                    rows = cursor.fetchall()
+                    backup_data['data']['user_settings'] = {
+                        'columns': columns,
+                        'rows': [list(row) for row in rows]
+                    }
                 else:
                     # 系统级备份：备份所有数据
                     tables = [
@@ -3638,6 +4050,9 @@ Cookie数量: {cookie_count}
 
                         # 删除用户的cookies
                         self._execute_sql(cursor, "DELETE FROM cookies WHERE user_id = ?", (user_id,))
+
+                    # 删除用户级设置
+                    self._execute_sql(cursor, "DELETE FROM user_settings WHERE user_id = ?", (user_id,))
                 else:
                     # 系统级导入：清空所有数据（除了用户和管理员密码）
                     tables = [
@@ -3658,6 +4073,7 @@ Cookie数量: {cookie_count}
                     if table_name not in ['cookies', 'keywords', 'cookie_status', 'cards',
                                         'delivery_rules', 'default_replies', 'notification_channels',
                                         'message_notifications', 'system_settings', 'item_info',
+                                        'user_settings',
                                         'ai_reply_settings', 'ai_conversations', 'ai_item_cache']:
                         continue
 
@@ -3675,6 +4091,18 @@ Cookie数量: {cookie_count}
                             row_dict = dict(zip(columns, row))
                             row_dict['user_id'] = user_id
                             updated_rows.append([row_dict[col] for col in columns])
+                        rows = updated_rows
+
+                    # 用户级导入 user_settings 时，强制绑定当前 user_id，
+                    # 并移除主键 id，避免跨环境导入时主键冲突。
+                    if user_id is not None and table_name == 'user_settings':
+                        filtered_columns = [col for col in columns if col != 'id']
+                        updated_rows = []
+                        for row in rows:
+                            row_dict = dict(zip(columns, row))
+                            row_dict['user_id'] = user_id
+                            updated_rows.append([row_dict.get(col) for col in filtered_columns])
+                        columns = filtered_columns
                         rows = updated_rows
 
                     # 构建插入语句
@@ -6770,17 +7198,42 @@ Cookie数量: {cookie_count}
                 logger.error(f"获取订单退款前状态失败: {order_id} - {e}")
                 return None
 
-    def get_orders_by_cookie(self, cookie_id: str, limit: int = 100):
-        """根据Cookie ID获取订单列表"""
+    def get_orders_by_cookie(self, cookie_id: str, limit: int = 100, days: int = 0):
+        """根据Cookie ID获取订单列表
+
+        Args:
+            cookie_id: 账号ID
+            limit: 返回条数上限
+            days: 最近N天过滤，0表示不过滤
+        """
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                cursor.execute('''
+                try:
+                    normalized_limit = int(limit or 100)
+                except (TypeError, ValueError):
+                    normalized_limit = 100
+                normalized_limit = max(1, min(normalized_limit, 10000))
+
+                try:
+                    normalized_days = int(days or 0)
+                except (TypeError, ValueError):
+                    normalized_days = 0
+                normalized_days = max(0, min(normalized_days, 365))
+
+                params: List[Any] = [cookie_id]
+                where_clause = "cookie_id = ?"
+                if normalized_days > 0:
+                    where_clause += " AND datetime(created_at) >= datetime('now', ?)"
+                    params.append(f"-{normalized_days} days")
+                params.append(normalized_limit)
+
+                cursor.execute(f'''
                 SELECT order_id, item_id, buyer_id, buyer_nick, sid, spec_name, spec_value,
                        spec_name_2, spec_value_2, quantity, amount, order_status, created_at, updated_at
-                FROM orders WHERE cookie_id = ?
-                ORDER BY created_at DESC LIMIT ?
-                ''', (cookie_id, limit))
+                FROM orders WHERE {where_clause}
+                ORDER BY datetime(created_at) DESC, order_id DESC LIMIT ?
+                ''', tuple(params))
 
                 orders = []
                 for row in cursor.fetchall():
@@ -6806,6 +7259,347 @@ Cookie数量: {cookie_count}
             except Exception as e:
                 logger.error(f"获取Cookie订单列表失败: {cookie_id} - {e}")
                 return []
+
+    @staticmethod
+    def _build_proxy_info_summary(record: Dict[str, Any]) -> str:
+        def _mask_contact(raw: str) -> str:
+            text = str(raw or "").strip()
+            if not text:
+                return ""
+            if re.match(r"^1[3-9]\d{9}$", text):
+                return f"{text[:3]}****{text[-4:]}"
+            if len(text) <= 5:
+                return "***"
+            return f"{text[:2]}***{text[-2:]}"
+
+        parts = []
+        account = str(record.get('parsed_account') or '').strip()
+        server = str(record.get('parsed_server') or '').strip()
+        role = str(record.get('parsed_role') or '').strip()
+        contact = str(record.get('parsed_contact') or '').strip()
+        remark = str(record.get('parsed_remark') or '').strip()
+        raw_text = str(record.get('raw_text') or '').strip()
+
+        if account:
+            parts.append(f"账号:{account}")
+        if server:
+            parts.append(f"区服:{server}")
+        if role:
+            parts.append(f"角色:{role}")
+        if contact:
+            parts.append(f"联系:{_mask_contact(contact)}")
+        if remark:
+            parts.append(f"备注:{remark[:20]}")
+
+        if parts:
+            return " | ".join(parts)[:120]
+
+        normalized_raw = raw_text.replace('\r', ' ').replace('\n', ' ')
+        return normalized_raw[:120]
+
+    def create_order_proxy_info(self, user_id: int = None, cookie_id: str = None, order_id: str = None,
+                                item_id: str = None, buyer_id: str = None, buyer_nick: str = None, chat_id: str = None,
+                                source_msg_id: str = None, order_status: str = None, raw_text: str = None,
+                                keyword_hit: bool = True, parsed_account: str = None, parsed_server: str = None,
+                                parsed_role: str = None, parsed_contact: str = None, parsed_remark: str = None,
+                                fingerprint: str = None) -> bool:
+        """记录订单代拍信息时间线（按fingerprint去重）"""
+        with self.lock:
+            try:
+                if not cookie_id or not order_id or not raw_text or not fingerprint:
+                    return False
+
+                cursor = self.conn.cursor()
+                effective_user_id = user_id
+                if effective_user_id is None:
+                    self._execute_sql(cursor, "SELECT user_id FROM cookies WHERE id = ?", (cookie_id,))
+                    user_row = cursor.fetchone()
+                    effective_user_id = user_row[0] if user_row else None
+
+                if not effective_user_id:
+                    logger.warning(f"记录代拍信息失败，无法确定用户归属: cookie_id={cookie_id}, order_id={order_id}")
+                    return False
+
+                self._execute_sql(cursor, '''
+                    INSERT OR IGNORE INTO order_proxy_infos (
+                        user_id, cookie_id, order_id, item_id, buyer_id, buyer_nick, chat_id,
+                        source_msg_id, order_status, raw_text, keyword_hit,
+                        parsed_account, parsed_server, parsed_role, parsed_contact, parsed_remark, fingerprint
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    effective_user_id,
+                    str(cookie_id).strip(),
+                    str(order_id).strip(),
+                    str(item_id).strip() if item_id else None,
+                    str(buyer_id).strip() if buyer_id else None,
+                    str(buyer_nick).strip() if buyer_nick else None,
+                    str(chat_id).strip() if chat_id else None,
+                    str(source_msg_id).strip() if source_msg_id else None,
+                    str(order_status).strip() if order_status else None,
+                    str(raw_text).strip(),
+                    1 if keyword_hit else 0,
+                    str(parsed_account).strip() if parsed_account else None,
+                    str(parsed_server).strip() if parsed_server else None,
+                    str(parsed_role).strip() if parsed_role else None,
+                    str(parsed_contact).strip() if parsed_contact else None,
+                    str(parsed_remark).strip() if parsed_remark else None,
+                    str(fingerprint).strip(),
+                ))
+
+                inserted = cursor.rowcount > 0
+                self.conn.commit()
+                return inserted
+            except Exception as e:
+                logger.error(f"记录订单代拍信息失败: order_id={order_id}, error={e}")
+                self.conn.rollback()
+                return False
+
+    def get_order_proxy_infos(self, order_id: str, user_id: int = None, limit: int = 100) -> List[Dict[str, Any]]:
+        """获取订单代拍信息时间线（倒序）"""
+        with self.lock:
+            try:
+                if not order_id:
+                    return []
+
+                cursor = self.conn.cursor()
+                limit = max(1, min(int(limit or 100), 500))
+                params: List[Any] = [str(order_id).strip()]
+                where_clause = "order_id = ?"
+                if user_id is not None:
+                    where_clause += " AND user_id = ?"
+                    params.append(user_id)
+
+                params.append(limit)
+                self._execute_sql(cursor, f'''
+                    SELECT id, user_id, cookie_id, order_id, item_id, buyer_id, buyer_nick, chat_id,
+                           source_msg_id, order_status, raw_text, keyword_hit,
+                           parsed_account, parsed_server, parsed_role, parsed_contact, parsed_remark, fingerprint, created_at
+                    FROM order_proxy_infos
+                    WHERE {where_clause}
+                    ORDER BY datetime(created_at) DESC, id DESC
+                    LIMIT ?
+                ''', tuple(params))
+
+                rows = cursor.fetchall()
+                result: List[Dict[str, Any]] = []
+                for row in rows:
+                    result.append({
+                        'id': row[0],
+                        'user_id': row[1],
+                        'cookie_id': row[2],
+                        'order_id': row[3],
+                        'item_id': row[4],
+                        'buyer_id': row[5],
+                        'buyer_nick': row[6],
+                        'chat_id': row[7],
+                        'source_msg_id': row[8],
+                        'order_status': row[9],
+                        'raw_text': row[10],
+                        'keyword_hit': bool(row[11]),
+                        'parsed_account': row[12],
+                        'parsed_server': row[13],
+                        'parsed_role': row[14],
+                        'parsed_contact': row[15],
+                        'parsed_remark': row[16],
+                        'fingerprint': row[17],
+                        'created_at': row[18],
+                        'summary': self._build_proxy_info_summary({
+                            'parsed_account': row[12],
+                            'parsed_server': row[13],
+                            'parsed_role': row[14],
+                            'parsed_contact': row[15],
+                            'parsed_remark': row[16],
+                            'raw_text': row[10],
+                        }),
+                    })
+                return result
+            except Exception as e:
+                logger.error(f"获取订单代拍信息失败: order_id={order_id}, error={e}")
+                return []
+
+    def create_order_auto_message_record(self, *, cookie_id: str, order_id: str, message_type: str,
+                                         user_id: int = None, message_text: str = None, source_msg_id: str = None) -> bool:
+        """记录订单自动消息发送标记（基于唯一索引去重）。"""
+        with self.lock:
+            try:
+                if not cookie_id or not order_id or not message_type:
+                    return False
+
+                cursor = self.conn.cursor()
+                effective_user_id = user_id
+                if effective_user_id is None:
+                    self._execute_sql(cursor, "SELECT user_id FROM cookies WHERE id = ?", (cookie_id,))
+                    user_row = cursor.fetchone()
+                    effective_user_id = user_row[0] if user_row else None
+
+                if not effective_user_id:
+                    logger.warning(
+                        f"记录订单自动消息标记失败，无法确定用户归属: cookie_id={cookie_id}, order_id={order_id}, message_type={message_type}"
+                    )
+                    return False
+
+                self._execute_sql(cursor, '''
+                    INSERT OR IGNORE INTO order_auto_messages (
+                        user_id, cookie_id, order_id, message_type, message_text, source_msg_id
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                ''', (
+                    int(effective_user_id),
+                    str(cookie_id).strip(),
+                    str(order_id).strip(),
+                    str(message_type).strip(),
+                    str(message_text).strip() if message_text is not None else None,
+                    str(source_msg_id).strip() if source_msg_id else None,
+                ))
+                inserted = cursor.rowcount > 0
+                self.conn.commit()
+                return inserted
+            except Exception as e:
+                logger.error(
+                    f"记录订单自动消息标记失败: cookie_id={cookie_id}, order_id={order_id}, message_type={message_type}, error={e}"
+                )
+                self.conn.rollback()
+                return False
+
+    def delete_order_auto_message_record(self, *, cookie_id: str, order_id: str, message_type: str) -> bool:
+        """删除订单自动消息标记（发送失败回滚时使用）。"""
+        with self.lock:
+            try:
+                if not cookie_id or not order_id or not message_type:
+                    return False
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, '''
+                    DELETE FROM order_auto_messages
+                    WHERE cookie_id = ? AND order_id = ? AND message_type = ?
+                ''', (
+                    str(cookie_id).strip(),
+                    str(order_id).strip(),
+                    str(message_type).strip(),
+                ))
+                deleted = cursor.rowcount > 0
+                self.conn.commit()
+                return deleted
+            except Exception as e:
+                logger.error(
+                    f"删除订单自动消息标记失败: cookie_id={cookie_id}, order_id={order_id}, message_type={message_type}, error={e}"
+                )
+                self.conn.rollback()
+                return False
+
+    def get_recent_order_proxy_infos(self, user_id: int, limit: int = 20, cookie_id: str = None) -> List[Dict[str, Any]]:
+        """获取用户最近代拍信息时间线"""
+        with self.lock:
+            try:
+                if not user_id:
+                    return []
+
+                cursor = self.conn.cursor()
+                limit = max(1, min(int(limit or 20), 50))
+                params: List[Any] = [user_id]
+                where_clause = "user_id = ?"
+                if cookie_id:
+                    where_clause += " AND cookie_id = ?"
+                    params.append(str(cookie_id).strip())
+                params.append(limit)
+
+                self._execute_sql(cursor, f'''
+                    SELECT id, user_id, cookie_id, order_id, item_id, buyer_id, buyer_nick, chat_id,
+                           source_msg_id, order_status, raw_text, keyword_hit,
+                           parsed_account, parsed_server, parsed_role, parsed_contact, parsed_remark, fingerprint, created_at
+                    FROM order_proxy_infos
+                    WHERE {where_clause}
+                    ORDER BY datetime(created_at) DESC, id DESC
+                    LIMIT ?
+                ''', tuple(params))
+
+                rows = cursor.fetchall()
+                result: List[Dict[str, Any]] = []
+                for row in rows:
+                    result.append({
+                        'id': row[0],
+                        'user_id': row[1],
+                        'cookie_id': row[2],
+                        'order_id': row[3],
+                        'item_id': row[4],
+                        'buyer_id': row[5],
+                        'buyer_nick': row[6],
+                        'chat_id': row[7],
+                        'source_msg_id': row[8],
+                        'order_status': row[9],
+                        'raw_text': row[10],
+                        'keyword_hit': bool(row[11]),
+                        'parsed_account': row[12],
+                        'parsed_server': row[13],
+                        'parsed_role': row[14],
+                        'parsed_contact': row[15],
+                        'parsed_remark': row[16],
+                        'fingerprint': row[17],
+                        'created_at': row[18],
+                        'summary': self._build_proxy_info_summary({
+                            'parsed_account': row[12],
+                            'parsed_server': row[13],
+                            'parsed_role': row[14],
+                            'parsed_contact': row[15],
+                            'parsed_remark': row[16],
+                            'raw_text': row[10],
+                        }),
+                    })
+                return result
+            except Exception as e:
+                logger.error(f"获取最近代拍信息失败: user_id={user_id}, error={e}")
+                return []
+
+    def get_order_proxy_info_summary_map(self, order_ids: List[str], user_id: int = None) -> Dict[str, Dict[str, Any]]:
+        """批量获取订单代拍信息统计与最新摘要"""
+        with self.lock:
+            try:
+                normalized_order_ids = [str(order_id).strip() for order_id in (order_ids or []) if str(order_id).strip()]
+                if not normalized_order_ids:
+                    return {}
+
+                summary_map: Dict[str, Dict[str, Any]] = {
+                    order_id: {
+                        'proxy_info_count': 0,
+                        'proxy_info_latest_at': None,
+                        'proxy_info_latest_summary': '',
+                    } for order_id in normalized_order_ids
+                }
+
+                cursor = self.conn.cursor()
+                placeholders = ','.join(['?'] * len(normalized_order_ids))
+                params: List[Any] = list(normalized_order_ids)
+                where_clause = f"order_id IN ({placeholders})"
+                if user_id is not None:
+                    where_clause += " AND user_id = ?"
+                    params.append(user_id)
+
+                self._execute_sql(cursor, f'''
+                    SELECT id, order_id, raw_text, parsed_account, parsed_server, parsed_role, parsed_contact, parsed_remark, created_at
+                    FROM order_proxy_infos
+                    WHERE {where_clause}
+                    ORDER BY order_id ASC, datetime(created_at) DESC, id DESC
+                ''', tuple(params))
+
+                for row in cursor.fetchall():
+                    order_id = row[1]
+                    if order_id not in summary_map:
+                        continue
+                    summary_entry = summary_map[order_id]
+                    summary_entry['proxy_info_count'] += 1
+                    if not summary_entry['proxy_info_latest_at']:
+                        summary_entry['proxy_info_latest_at'] = row[8]
+                        summary_entry['proxy_info_latest_summary'] = self._build_proxy_info_summary({
+                            'raw_text': row[2],
+                            'parsed_account': row[3],
+                            'parsed_server': row[4],
+                            'parsed_role': row[5],
+                            'parsed_contact': row[6],
+                            'parsed_remark': row[7],
+                        })
+
+                return summary_map
+            except Exception as e:
+                logger.error(f"批量获取订单代拍摘要失败: error={e}")
+                return {}
 
     def delete_order(self, order_id: str, cookie_id: str = None) -> bool:
         """删除订单，可选限定所属账号。"""
@@ -7424,6 +8218,7 @@ Cookie数量: {cookie_count}
                     'ai_item_cache': 'id',
                     'item_info': 'id',
                     'message_notifications': 'id',
+                    'goofish_replicate_logs': 'id',
                     'cards': 'id',
                     'delivery_rules': 'id',
                     'notification_channels': 'id',
@@ -7861,6 +8656,107 @@ Cookie数量: {cookie_count}
         except Exception as e:
             logger.error(f"获取风控日志数量失败: {e}")
             return 0
+
+    # ==================== 闲鱼复刻发布日志 ====================
+
+    def create_goofish_replicate_log(
+        self,
+        user_id: int,
+        cookie_id: str,
+        source_url: str = '',
+        source_item_id: str = '',
+        status: str = 'pending',
+        message: str = ''
+    ) -> Optional[int]:
+        """创建复刻发布日志，返回日志ID。"""
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                self._execute_sql(
+                    cursor,
+                    '''
+                    INSERT INTO goofish_replicate_logs
+                    (user_id, cookie_id, source_url, source_item_id, status, message)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ''',
+                    (
+                        int(user_id),
+                        str(cookie_id or ''),
+                        str(source_url or ''),
+                        str(source_item_id or ''),
+                        str(status or 'pending'),
+                        str(message or '')
+                    )
+                )
+                self.conn.commit()
+                return cursor.lastrowid
+        except Exception as e:
+            logger.error(f"创建咸鱼复刻日志失败: {e}")
+            return None
+
+    def update_goofish_replicate_log_status(
+        self,
+        log_id: int,
+        status: str,
+        message: str = '',
+        target_url: str = None
+    ) -> bool:
+        """更新复刻发布日志状态。"""
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                update_fields = ["status = ?", "message = ?", "updated_at = CURRENT_TIMESTAMP"]
+                params: List[Any] = [str(status or ''), str(message or '')]
+
+                if target_url is not None:
+                    update_fields.append("target_url = ?")
+                    params.append(str(target_url or ''))
+
+                params.append(int(log_id))
+                sql = f"UPDATE goofish_replicate_logs SET {', '.join(update_fields)} WHERE id = ?"
+                self._execute_sql(cursor, sql, tuple(params))
+                self.conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"更新咸鱼复刻日志失败: {e}")
+            return False
+
+    def get_goofish_replicate_logs(self, user_id: int, limit: int = 20) -> List[Dict[str, Any]]:
+        """获取用户最近的复刻发布日志（默认20条，最大20条）。"""
+        try:
+            safe_limit = max(1, min(20, int(limit or 20)))
+            with self.lock:
+                cursor = self.conn.cursor()
+                self._execute_sql(
+                    cursor,
+                    '''
+                    SELECT id, user_id, cookie_id, source_url, source_item_id, status, message, target_url, created_at, updated_at
+                    FROM goofish_replicate_logs
+                    WHERE user_id = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    ''',
+                    (int(user_id), safe_limit)
+                )
+                rows = cursor.fetchall()
+                logs: List[Dict[str, Any]] = []
+                for row in rows:
+                    logs.append({
+                        'id': row[0],
+                        'user_id': row[1],
+                        'cookie_id': row[2],
+                        'source_url': row[3] or '',
+                        'source_item_id': row[4] or '',
+                        'status': row[5] or '',
+                        'message': row[6] or '',
+                        'target_url': row[7] or '',
+                        'created_at': row[8],
+                        'updated_at': row[9],
+                    })
+                return logs
+        except Exception as e:
+            logger.error(f"获取咸鱼复刻日志失败: {e}")
+            return []
 
     def delete_risk_control_log(self, log_id: int) -> bool:
         """

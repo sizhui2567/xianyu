@@ -12,6 +12,9 @@ import json
 import time
 import requests
 import threading
+import re
+import html
+import xml.etree.ElementTree as ET
 from typing import List, Dict, Optional
 from loguru import logger
 from db_manager import db_manager
@@ -25,27 +28,31 @@ class AIReplyEngine:
         # 用于控制同一chat_id消息的串行处理
         self._chat_locks = {}
         self._chat_locks_lock = threading.Lock()
-    
+        self._last_errors = {}
+        self._last_errors_lock = threading.Lock()
     def _init_default_prompts(self):
-        """初始化默认提示词（用于构建统一提示词）"""
+        """Initialize default prompts (used to build unified system prompt)"""
         self.default_prompts = {
-            'price': '''【议价场景】
-策略：根据议价次数递减优惠
-- 第1次：可小幅优惠，表达诚意
-- 第2次：中等优惠，强调已是优惠价
-- 第3次及以后：最大优惠或坚持底线
-语气友好但坚定，突出商品价值和优势。''',
-            
-            'tech': '''【技术/产品问题】
-基于商品信息回答，不要自行发挥。
-如果问题超出商品信息范围，回复："等等，这个我需要看一看"''',
-            
-            'default': '''【一般咨询】
-基于商品信息回答物流、售后等问题。
-如果问题超出商品信息范围，回复："等等，这个我需要看一看"
-如果客户明确询问退款，回复："虚拟产品，一旦发出是不可以退款的"'''
+            'price': '''[Bargain Scenario]
+Strategy: offer discounts progressively by bargain rounds
+- Round 1: small discount with goodwill
+- Round 2: moderate discount and emphasize current value
+- Round 3+: maximum discount or hold bottom line
+Keep friendly but firm tone, highlight value and advantages.''',
+
+            'tech': '''[Technical/Product Questions - Concert Proxy Buying]
+Concert-related general questions are allowed (other sessions, city/date selection, tier/budget suggestions).
+Use practical guidance first, then ask for key details to narrow down (city/date/session/budget).
+Allow reasonable inference and related suggestions, but never fabricate facts or promise 100% success.
+For risk topics (real-name, face verification, account safety), give actionable steps first, then boundaries.''',
+
+            'default': '''[General Inquiry - Concert Proxy Buying]
+For broad concert questions, answer directly with practical options instead of rigid refusal.
+When user asks for other sessions of the same artist, proactively provide options (city/date/session) and guide for missing info.
+Explain virtual-service flow clearly (pre-check -> payment -> submit proxy info -> pending shipment follow-up).
+After execution starts, no no-reason refund; if we did not execute, negotiate by rules.'''
         }
-    
+
     def _resolve_api_type(self, settings: dict) -> str:
         """根据设置解析实际的API类型（支持显式设置和自动检测）"""
         api_type = (settings.get('api_type') or '').strip()
@@ -68,6 +75,50 @@ class AIReplyEngine:
         """判断是否为Gemini API"""
         model_name = settings.get('model_name', '').lower()
         return 'gemini' in model_name
+
+    def _set_last_error(self, cookie_id: str, message: Optional[str]):
+        with self._last_errors_lock:
+            if message:
+                self._last_errors[cookie_id] = str(message)
+            else:
+                self._last_errors.pop(cookie_id, None)
+
+    def get_last_error(self, cookie_id: str) -> str:
+        with self._last_errors_lock:
+            return self._last_errors.get(cookie_id, '')
+
+    def _build_openai_compatible_endpoint(self, base_url: str, endpoint: str) -> str:
+        """
+        构建兼容URL：
+        - OpenAI: https://api.openai.com/v1 + /chat/completions
+        - 豆包方舟: https://ark.../api/v3 + /chat/completions（不能再拼/v1）
+        - 智谱: https://open.bigmodel.cn/api/paas/v4 + /chat/completions（不能再拼/v1）
+        """
+        base = (base_url or '').strip().rstrip('/')
+        if not base:
+            raise ValueError("base_url 不能为空")
+
+        lowered = base.lower()
+        removable_suffixes = ('/chat/completions', '/responses', '/completions', '/models')
+        for suffix in removable_suffixes:
+            if lowered.endswith(suffix):
+                base = base[:-len(suffix)]
+                lowered = base.lower()
+                break
+
+        # 已明确版本路径时，不再强制追加 /v1
+        has_explicit_version = (
+            lowered.endswith('/v1')
+            or lowered.endswith('/api/v3')
+            or lowered.endswith('/api/paas/v4')
+            or lowered.endswith('/compatible-mode/v1')
+            or re.search(r'/v\d+(\.\d+)?$', lowered) is not None
+        )
+        if not has_explicit_version:
+            base = f"{base}/v1"
+
+        endpoint_path = endpoint if endpoint.startswith('/') else f"/{endpoint}"
+        return f"{base}{endpoint_path}"
     
     def _build_unified_system_prompt(self, custom_prompts: dict, settings: dict) -> str:
         """
@@ -83,34 +134,44 @@ class AIReplyEngine:
         max_bargain_rounds = settings.get('max_bargain_rounds', 3)
         max_discount_percent = settings.get('max_discount_percent', 10)
         max_discount_amount = settings.get('max_discount_amount', 100)
-        
-        unified_prompt = f"""你是一位专业的电商客服AI助手。请根据用户消息和上下文，直接生成合适的回复。
+        unified_prompt = f"""You are an e-commerce customer-service assistant. Generate a direct, helpful reply from user message and context.
 
-## 核心原则
-1. **准确理解意图**：只根据用户实际说的内容判断，不要过度解读
-2. **不要主动提及敏感话题**：用户没提到的（如退款、砍价）不要主动提
-3. **基于商品信息回答**：只回答商品信息中有的内容
-4. **避免重复**：结合对话历史，不要重复之前说过的话
-5. **语言简洁友好**：回复要自然、简短，尽量别超过20个字
+## Core Rules
+1. Understand user intent accurately; do not over-interpret.
+2. Do not introduce sensitive topics unless user asked.
+3. Use known product/order facts first. For concert general questions, provide practical guidance even without full item data.
+4. Avoid repeating prior replies in the same conversation.
+5. Keep response concise, friendly, and practical.
+6. If key info is missing, ask 1-2 clarifying questions before concluding.
+7. Reply in the same language as the user (Chinese user -> Chinese reply).
+8. Prefer helpful suggestions over rigid refusal; if uncertain, mark it as estimate and propose next verification step.
+9. If online-search snippets are provided, use them as references and avoid absolute claims.
 
-## 场景处理指南
-
-### 当用户明确要求降价/优惠/砍价时
+## Scenario Guides
+### Bargain requests
 {price_guide}
-- 议价限制：最多{max_bargain_rounds}轮，最大优惠{max_discount_percent}%或{max_discount_amount}元
+- Limits: up to {max_bargain_rounds} rounds, max discount {max_discount_percent}% or {max_discount_amount} CNY.
 
-### 当用户询问产品技术/功能/使用问题时
+### Technical / product / usage questions
 {tech_guide}
 
-### 其他一般咨询（物流、售后、商品介绍等）
+### General inquiry (shipping, after-sales, introductions)
 {default_guide}
 
-## 特别注意
-- 用户只是问价格≠用户在砍价，正常回答价格即可
-- 用户咨询售后≠用户要退款，正常解答即可
-- 如果用户的问题超过你的回答范围，比如发图片，可以说"等等，这个问题我需要看看"，不要自己回答
+### Same artist other sessions
+- Do not only say "I will check".
+- First provide selectable directions: city, date, session/tier.
+- Suggested question: "Can you tell me your preferred city/date and budget? I can narrow down suitable sessions for you."
 
-请直接输出回复内容，不要输出分析过程。"""
+### Broad concert consultation
+- If user asks about concert-related topics (session choice, budget strategy, queue risk, real-name prep), answer directly with actionable suggestions.
+- If exact data is missing, provide a likely range/options and explicitly ask for one missing key detail.
+
+## Important
+- Asking price is not always bargaining.
+- After-sales inquiry is not equal to refund request.
+- If data is uncertain, state that you need to verify instead of guessing.
+Output only the final reply text, no analysis."""
         
         return unified_prompt
 
@@ -238,10 +299,7 @@ class AIReplyEngine:
 
     def _call_openai_chat_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
         """调用OpenAI Chat Completions API（兼容OpenAI / Ollama / 其他兼容服务）"""
-        base_url = settings['base_url'].rstrip('/')
-        if not base_url.endswith('/v1'):
-            base_url = base_url + '/v1'
-        url = f"{base_url}/chat/completions"
+        url = self._build_openai_compatible_endpoint(settings['base_url'], '/chat/completions')
 
         headers = {"Content-Type": "application/json"}
         api_key = settings.get('api_key', '')
@@ -267,10 +325,7 @@ class AIReplyEngine:
 
     def _call_openai_responses_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
         """调用OpenAI Responses API"""
-        base_url = settings['base_url'].rstrip('/')
-        if not base_url.endswith('/v1'):
-            base_url = base_url + '/v1'
-        url = f"{base_url}/responses"
+        url = self._build_openai_compatible_endpoint(settings['base_url'], '/responses')
 
         headers = {
             "Authorization": f"Bearer {settings['api_key']}",
@@ -389,6 +444,150 @@ class AIReplyEngine:
             if chat_id not in self._chat_locks:
                 self._chat_locks[chat_id] = threading.Lock()
             return self._chat_locks[chat_id]
+
+    def _get_cookie_owner_user_id(self, cookie_id: str) -> Optional[int]:
+        """获取cookie归属用户ID。"""
+        try:
+            cookie_detail = db_manager.get_cookie_details(cookie_id)
+            if not cookie_detail:
+                return None
+            owner_user_id = cookie_detail.get('user_id')
+            if owner_user_id is None:
+                return None
+            return int(owner_user_id)
+        except Exception as e:
+            logger.warning(f"获取cookie归属用户失败: cookie_id={cookie_id}, error={e}")
+            return None
+
+    def _build_kb_context(self, cookie_id: str, query_text: str, settings: dict) -> str:
+        """按配置检索知识库并拼接上下文。"""
+        if not settings.get('kb_enabled', False):
+            return ""
+
+        owner_user_id = self._get_cookie_owner_user_id(cookie_id)
+        if owner_user_id is None:
+            return ""
+
+        top_k = settings.get('kb_top_k', 3)
+        try:
+            top_k = int(top_k)
+        except Exception:
+            top_k = 3
+        top_k = max(1, min(top_k, 10))
+
+        sources = db_manager.search_ai_kb_chunks(
+            user_id=owner_user_id,
+            cookie_id=cookie_id,
+            query=query_text,
+            top_k=top_k
+        )
+        if not sources:
+            return ""
+
+        lines = []
+        for idx, source in enumerate(sources, start=1):
+            title = source.get('title') or '未命名文档'
+            content = (source.get('content') or '').strip()
+            score = source.get('score', 0)
+            if not content:
+                continue
+            lines.append(f"[{idx}] 标题: {title} (匹配分: {score})\n{content}")
+
+        if not lines:
+            return ""
+        return "\n\n".join(lines)
+
+    def perform_web_search(
+        self,
+        query: str,
+        top_k: int = 3,
+        timeout_sec: int = 6,
+        raise_on_error: bool = False
+    ) -> List[Dict[str, str]]:
+        """
+        轻量联网搜索（Bing RSS），返回结构化结果。
+        """
+        try:
+            clean_query = re.sub(r"\s+", " ", str(query or "")).strip()
+            if not clean_query:
+                return []
+
+            top_k = max(1, min(int(top_k or 3), 8))
+            timeout_sec = max(3, min(int(timeout_sec or 6), 20))
+
+            url = "https://www.bing.com/search"
+            params = {
+                "q": clean_query,
+                "format": "rss",
+                "setlang": "zh-Hans",
+            }
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36"
+                )
+            }
+
+            response = requests.get(url, params=params, headers=headers, timeout=timeout_sec)
+            response.raise_for_status()
+
+            root = ET.fromstring(response.text)
+            items = root.findall("./channel/item")
+            results: List[Dict[str, str]] = []
+
+            for item in items:
+                title = html.unescape((item.findtext("title") or "").strip())
+                link = (item.findtext("link") or "").strip()
+                snippet_raw = item.findtext("description") or ""
+                snippet_no_html = re.sub(r"<[^>]+>", " ", snippet_raw)
+                snippet = html.unescape(re.sub(r"\s+", " ", snippet_no_html).strip())
+
+                if not title and not link and not snippet:
+                    continue
+
+                results.append({
+                    "title": title[:200],
+                    "url": link[:1000],
+                    "snippet": snippet[:500],
+                })
+
+                if len(results) >= top_k:
+                    break
+
+            return results
+        except Exception as e:
+            if raise_on_error:
+                raise
+            logger.warning(f"联网搜索失败（已降级跳过）: {e}")
+            return []
+
+    def _build_web_search_context(self, message: str, item_info: dict, settings: dict) -> str:
+        """按配置执行联网搜索并拼接上下文。"""
+        if not settings.get("web_search_enabled", False):
+            return ""
+
+        query = re.sub(r"\s+", " ", str(message or "")).strip()
+        if not query:
+            return ""
+
+        item_title = str(item_info.get("title") or "").strip()
+        if item_title and item_title not in query:
+            query = f"{query} {item_title}".strip()
+
+        top_k = settings.get("web_search_top_k", 3)
+        timeout_sec = settings.get("web_search_timeout_sec", 6)
+        results = self.perform_web_search(query=query, top_k=top_k, timeout_sec=timeout_sec, raise_on_error=False)
+        if not results:
+            return ""
+
+        lines: List[str] = []
+        for idx, result in enumerate(results, start=1):
+            title = result.get("title") or "未命名来源"
+            url = result.get("url") or ""
+            snippet = result.get("snippet") or ""
+            lines.append(f"[{idx}] 标题: {title}\n链接: {url}\n摘要: {snippet}")
+
+        return "\n\n".join(lines)
     
     def generate_reply(self, message: str, item_info: dict, chat_id: str,
                       cookie_id: str, user_id: str, item_id: str,
@@ -401,6 +600,7 @@ class AIReplyEngine:
             return None
         
         try:
+            self._set_last_error(cookie_id, None)
             # 先保存用户消息到数据库（意图暂时设为None，后续可根据需要更新）
             message_created_at = self.save_conversation(
                 chat_id, cookie_id, user_id, item_id, "user", message, intent=None
@@ -448,6 +648,10 @@ class AIReplyEngine:
                 item_desc += f"商品价格: {item_info.get('price', '未知')}元\n"
                 item_desc += f"商品描述: {item_info.get('desc', '无')}"
 
+                # 5.1 检索知识库上下文（可选）
+                kb_context = self._build_kb_context(cookie_id, message, settings)
+                web_context = self._build_web_search_context(message, item_info, settings)
+
                 # 6. 构建对话历史字符串
                 context_str = ""
                 if context:
@@ -462,6 +666,12 @@ class AIReplyEngine:
 
 ## 对话历史
 {context_str if context_str else '(新对话，暂无历史)'}
+
+## 知识库命中
+{kb_context if kb_context else '(未命中知识库或知识库未启用)'}
+
+## 联网搜索命中
+{web_context if web_context else '(未启用联网搜索或未命中)'}
 
 ## 对话状态
 - 当前对话轮数：第{conversation_rounds + 1}轮
@@ -509,10 +719,12 @@ class AIReplyEngine:
                 self.save_conversation(chat_id, cookie_id, user_id, item_id, "assistant", reply, intent=None)
                 
                 logger.info(f"AI回复生成成功 (账号: {cookie_id}): {reply}")
+                self._set_last_error(cookie_id, None)
                 return reply
                 
         except Exception as e:
             logger.error(f"AI回复生成失败 {cookie_id}: {e}")
+            self._set_last_error(cookie_id, str(e))
             if hasattr(e, 'response') and hasattr(e.response, 'url'):
                 logger.error(f"请求URL: {e.response.url}")
             if hasattr(e, 'request') and hasattr(e.request, 'url'):
