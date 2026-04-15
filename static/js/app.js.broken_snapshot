@@ -12461,7 +12461,7 @@ async function loadSystemSettings() {
 }
 
 // 鍔犺浇API瀹夊叏璁剧疆
-const UPDATE_SOURCE_SAMPLE_REPO = 'https://github.com/GuDong2003/xianyu-auto-reply-fix';
+const UPDATE_SOURCE_SAMPLE_REPO = 'https://github.com/sizhui2567/xianyu';
 
 function setUpdateSourceStatus(message = '', type = 'muted') {
     const statusEl = document.getElementById('updateSourceConfigStatus');

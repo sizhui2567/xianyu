@@ -11,6 +11,7 @@ import aiohttp
 import yaml
 from loguru import logger
 from playwright.async_api import async_playwright
+from app.core.runtime_paths import resolve_project_path
 
 
 class GoofishReplicateError(Exception):
@@ -143,7 +144,9 @@ class GoofishReplicatePublisher:
 
     @classmethod
     def _load_selector_overrides(cls) -> Dict[str, Any]:
-        config_path = Path(__file__).with_name("publish_selectors.yaml")
+        config_path = resolve_project_path("utils", "publish_selectors.yaml", must_exist=True)
+        if config_path is None:
+            config_path = Path(__file__).with_name("publish_selectors.yaml")
         merged = dict(cls.DEFAULT_SELECTORS)
         if not config_path.exists():
             return merged
@@ -1246,6 +1249,5 @@ class GoofishReplicatePublisher:
         except Exception as e:
             logger.error(f"[{self.cookie_id}] replicate publish runtime error: {e}")
             raise GoofishReplicateError(f"濠㈣泛绉撮崺銏ゅ矗閹存繄闁圭瑳鍡楅崒姘卞煑: {e}") from e
-
 
 

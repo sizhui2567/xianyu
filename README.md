@@ -30,8 +30,8 @@ Linux/macOS:
 ```bash
 git clone https://github.com/sizhui2567/xianyu.git
 cd xianyu
-chmod +x docker-deploy.sh
-./docker-deploy.sh
+chmod +x tools/scripts/docker-deploy.sh
+./tools/scripts/docker-deploy.sh
 ```
 
 Windows:
@@ -39,7 +39,7 @@ Windows:
 ```bat
 git clone https://github.com/sizhui2567/xianyu.git
 cd xianyu
-docker-deploy.bat
+tools\scripts\docker-deploy.bat
 ```
 
 默认访问地址：
@@ -104,19 +104,25 @@ python Start.py
 
 ## 项目目录（简）
 - `Start.py`：主启动入口
-- `reply_server.py`：FastAPI Web/API 服务
-- `XianyuAutoAsync.py`：闲鱼自动化核心逻辑
-- `cookie_manager.py`：多账号任务管理
-- `ai_reply_engine.py`：AI 回复引擎
-- `db_manager.py`：数据库与数据访问
-- `auto_updater.py`：在线更新模块
+- `app/api/`：API 与 Web 服务实现（含 `reply_server.py`）
+- `app/automation/`：自动化核心逻辑（含 `XianyuAutoAsync.py`）
+- `app/services/`：业务服务层（账号、AI、订单事件/状态）
+- `app/data/`：数据访问层（`db_manager.py`）
+- `app/infra/`：基础设施层（日志、更新、清单生成）
+- `app/core/`：核心配置层（`config.py`）
+- 根目录同名 `*.py`：兼容包装层（保留旧导入路径，逐步迁移用）
+- `tools/scripts/`：部署、调试、预检查脚本
 - `static/`：前端页面与静态资源
 - `utils/`：工具与业务辅助模块
+- `docs/analysis/`：分析文档
+- `docs/manual/`：使用与运维手册
+- `docs/reports/`：测试/联调报告
 
 ## 安全与配置建议
 - `global_config.yml` 中可能包含 Cookie、Token、API Key 等敏感信息，请勿上传。
 - 建议使用本地私有配置文件或环境变量管理密钥。
 - 生产环境请修改默认管理员账号密码，并启用最小权限原则。
+- 上传 GitHub 前请先看：[docs/manual/github_privacy_upload_checklist.md](docs/manual/github_privacy_upload_checklist.md)
 
 ## 参考项目
 - [zhinianboke-new/xianyu-auto-reply](https://github.com/zhinianboke-new/xianyu-auto-reply)

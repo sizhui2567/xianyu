@@ -8,7 +8,7 @@ FROM ${BASE_IMAGE}
 LABEL maintainer="GuDong2003"
 LABEL version="2.1.0"
 LABEL description="闲鱼管理系统 - GuDong2003 维护版本，支持多用户、多账号与自动化管理"
-LABEL repository="https://github.com/GuDong2003/xianyu-auto-reply-fix"
+LABEL repository="https://github.com/sizhui2567/xianyu"
 LABEL license="仅供学习与研究使用，禁止商业用途"
 LABEL author="GuDong2003"
 LABEL build-date=""
@@ -119,7 +119,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 # 复制启动脚本
 # 复制启动脚本和调试工具
 COPY entrypoint.sh /app/entrypoint.sh
-COPY debug-xvfb.sh /app/debug-xvfb.sh
+COPY tools/scripts/debug-xvfb.sh /app/debug-xvfb.sh
 
 # 设置执行权限（使用多种方式确保权限正确）
 RUN chmod +x /app/entrypoint.sh /app/debug-xvfb.sh && \

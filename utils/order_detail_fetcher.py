@@ -34,6 +34,17 @@ if os.getenv('DOCKER_ENV'):
         logger.warning(f"设置SelectorEventLoop失败: {e}")
 
 
+def _safe_print(message: str) -> None:
+    """Best-effort console output that never breaks business flow."""
+    try:
+        print(message)
+    except Exception as print_error:
+        try:
+            logger.debug(f"控制台输出失败，已忽略: {print_error}")
+        except Exception:
+            pass
+
+
 def _normalize_cached_amount(amount: Any) -> Optional[float]:
     if amount in (None, ''):
         return None
@@ -276,7 +287,7 @@ class OrderDetailFetcher:
 
                         if _should_use_cached_order(existing_order, item_config=item_config):
                             logger.info(f"📋 订单 {order_id} 已存在于数据库中且金额有效({amount})，直接返回缓存数据")
-                            print(f"✅ 订单 {order_id} 使用缓存数据，跳过浏览器获取")
+                            _safe_print(f"✅ 订单 {order_id} 使用缓存数据，跳过浏览器获取")
 
                             # 构建返回格式，与浏览器获取的格式保持一致
                             result = {
@@ -305,13 +316,13 @@ class OrderDetailFetcher:
                             return result
                         else:
                             logger.info(f"📋 订单 {order_id} 缓存字段不完整或状态无效，重新获取详情: amount={amount}, status={existing_order.get('order_status')}")
-                            print(f"⚠️ 订单 {order_id} 缓存不满足复用条件，重新获取详情...")
+                            _safe_print(f"⚠️ 订单 {order_id} 缓存不满足复用条件，重新获取详情...")
                 else:
                     logger.info(f"🔄 订单 {order_id} 强制刷新模式，跳过缓存检查")
 
                 # 只有在数据库中没有有效数据时才初始化浏览器
                 logger.info(f"🌐 订单 {order_id} 需要浏览器获取，开始初始化浏览器...")
-                print(f"🔍 订单 {order_id} 开始浏览器获取详情...")
+                _safe_print(f"🔍 订单 {order_id} 开始浏览器获取详情...")
 
                 # 确保浏览器准备就绪
                 if not await self._ensure_browser_ready():
@@ -2366,7 +2377,7 @@ async def fetch_order_detail_simple(
 
                 if _should_use_cached_order(existing_order, item_config=item_config):
                     logger.info(f"📋 订单 {order_id} 已存在于数据库中且金额有效({amount})，直接返回缓存数据")
-                    print(f"✅ 订单 {order_id} 使用缓存数据，跳过浏览器获取")
+                    _safe_print(f"✅ 订单 {order_id} 使用缓存数据，跳过浏览器获取")
 
                     # 构建返回格式
                     result = {
@@ -2397,16 +2408,16 @@ async def fetch_order_detail_simple(
                     return result
                 else:
                     logger.info(f"📋 订单 {order_id} 缓存字段不完整或状态无效，重新获取详情: amount={amount}, status={existing_order.get('order_status')}")
-                    print(f"⚠️ 订单 {order_id} 缓存不满足复用条件，重新获取详情...")
+                    _safe_print(f"⚠️ 订单 {order_id} 缓存不满足复用条件，重新获取详情...")
         except Exception as e:
             logger.warning(f"检查数据库缓存失败: {e}")
     else:
         logger.info(f"🔄 订单 {order_id} 强制刷新，跳过缓存检查")
-        print(f"🔄 订单 {order_id} 强制刷新模式...")
+        _safe_print(f"🔄 订单 {order_id} 强制刷新模式...")
 
     # 数据库中没有有效数据，使用浏览器获取
     logger.info(f"🌐 订单 {order_id} 需要浏览器获取，开始初始化浏览器...")
-    print(f"🔍 订单 {order_id} 开始浏览器获取详情...")
+    _safe_print(f"🔍 订单 {order_id} 开始浏览器获取详情...")
 
     fetcher = OrderDetailFetcher(cookie_string, headless, cookie_id_for_log=cookie_id_for_log)
     try:
@@ -2423,21 +2434,21 @@ if __name__ == "__main__":
         # 测试订单ID
         test_order_id = "2856024697612814489"
         
-        print(f"🔍 开始获取订单详情: {test_order_id}")
+        _safe_print(f"🔍 开始获取订单详情: {test_order_id}")
         
         result = await fetch_order_detail_simple(test_order_id, headless=False)
         
         if result:
-            print("✅ 订单详情获取成功:")
-            print(f"📋 订单ID: {result['order_id']}")
-            print(f"🌐 URL: {result['url']}")
-            print(f"📄 页面标题: {result['title']}")
-            print(f"🛍️ 规格名称: {result.get('spec_name', '未获取到')}")
-            print(f"📝 规格值: {result.get('spec_value', '未获取到')}")
-            print(f"🔢 数量: {result.get('quantity', '未获取到')}")
-            print(f"💰 金额: {result.get('amount', '未获取到')}")
+            _safe_print("✅ 订单详情获取成功:")
+            _safe_print(f"📋 订单ID: {result['order_id']}")
+            _safe_print(f"🌐 URL: {result['url']}")
+            _safe_print(f"📄 页面标题: {result['title']}")
+            _safe_print(f"🛍️ 规格名称: {result.get('spec_name', '未获取到')}")
+            _safe_print(f"📝 规格值: {result.get('spec_value', '未获取到')}")
+            _safe_print(f"🔢 数量: {result.get('quantity', '未获取到')}")
+            _safe_print(f"💰 金额: {result.get('amount', '未获取到')}")
         else:
-            print("❌ 订单详情获取失败")
+            _safe_print("❌ 订单详情获取失败")
     
     # 运行测试
     asyncio.run(test())

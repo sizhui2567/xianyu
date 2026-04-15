@@ -3282,7 +3282,11 @@ class XianyuSliderStealth:
             return 0
     
     def check_verification_success_fast(self, slider_button: ElementHandle):
-        """检查验证结果 - 极速模式"""
+        """检查验证结果 - 极速模式
+
+        Returns:
+            tuple[bool, Optional[ElementHandle]]: (是否成功, 重试元素)
+        """
         try:
             logger.info(f"【{self.pure_user_id}】检查验证结果（极速模式）...")
             
@@ -3300,7 +3304,7 @@ class XianyuSliderStealth:
                     # 如果frame被分离（detached），说明验证成功，容器已消失
                     if 'detached' in error_msg or 'disconnected' in error_msg:
                         logger.info(f"【{self.pure_user_id}】✓ Frame已被分离，验证成功")
-                        return True
+                        return True, None
             else:
                 target_frame = self.page
                 logger.info(f"【{self.pure_user_id}】在主页面检查验证结果")
@@ -3360,7 +3364,7 @@ class XianyuSliderStealth:
             # 如果容器不存在或不可见，直接返回成功
             if not container_exists or not container_visible:
                 logger.info(f"【{self.pure_user_id}】✓ 滑块容器已消失（不存在或不可见），验证成功")
-                return True
+                return True, None
             
             # 容器还在，需要等待更长时间并检查失败提示
             logger.info(f"【{self.pure_user_id}】滑块容器仍存在且可见，等待验证结果...")
@@ -3372,13 +3376,14 @@ class XianyuSliderStealth:
             # 如果容器消失了，返回成功
             if not container_exists or not container_visible:
                 logger.info(f"【{self.pure_user_id}】✓ 滑块容器已消失，验证成功")
-                return True
+                return True, None
             
             # 容器还在，检查是否有验证失败提示
             logger.info(f"【{self.pure_user_id}】滑块容器仍存在，检查验证失败提示...")
-            if self.check_verification_failure():
+            has_failure, retry_element = self.check_verification_failure()
+            if has_failure:
                 logger.warning(f"【{self.pure_user_id}】检测到验证失败提示，验证失败")
-                return False
+                return False, retry_element
             
             # 容器还在，但没有失败提示，可能还在验证中或验证失败
             # 再等待一小段时间后再次检查
@@ -3387,16 +3392,16 @@ class XianyuSliderStealth:
             
             if not container_exists or not container_visible:
                 logger.info(f"【{self.pure_user_id}】✓ 滑块容器已消失，验证成功")
-                return True
+                return True, None
             
             # 容器仍然存在，且没有失败提示，可能是验证失败但没有显示失败提示
             # 或者验证还在进行中，但为了不无限等待，返回失败
             logger.warning(f"【{self.pure_user_id}】滑块容器仍存在且可见，且未检测到失败提示，但验证可能失败")
-            return False
+            return False, None
             
         except Exception as e:
             logger.error(f"【{self.pure_user_id}】检查验证结果时出错: {str(e)}")
-            return False
+            return False, None
     
     def check_page_changed(self):
         """检查页面是否改变"""
@@ -3426,15 +3431,42 @@ class XianyuSliderStealth:
             return False
     
     def check_verification_failure(self):
-        """检查验证失败提示"""
+        """检查验证失败提示
+
+        Returns:
+            tuple[bool, Optional[ElementHandle]]: (是否检测到失败, 可点击的重试元素)
+        """
         try:
             logger.info(f"【{self.pure_user_id}】检查验证失败提示...")
             
             # 等待一下让失败提示出现（由于调用前已经等待了，这里等待时间缩短）
             time.sleep(1.5)
-            
-            # 检查页面内容中是否包含验证失败相关文字
-            page_content = self.page.content()
+
+            # 汇总要检查的上下文：已知滑块frame -> 主页面 -> 全部frame
+            contexts = []
+            seen_ctx = set()
+
+            def add_context(label, ctx):
+                if ctx is None:
+                    return
+                key = id(ctx)
+                if key in seen_ctx:
+                    return
+                seen_ctx.add(key)
+                contexts.append((label, ctx))
+
+            if hasattr(self, '_detected_slider_frame') and self._detected_slider_frame is not None:
+                add_context("已知Frame", self._detected_slider_frame)
+
+            add_context("主页面", self.page)
+
+            try:
+                for idx, frame in enumerate(self.page.frames):
+                    add_context(f"Frame {idx}", frame)
+            except Exception:
+                pass
+
+            # 检查页面内容中是否包含验证失败相关文字（覆盖 frame）
             failure_keywords = [
                 "验证失败",
                 "验证未通过",
@@ -3446,15 +3478,23 @@ class XianyuSliderStealth:
             ]
             
             found_failure = False
-            for keyword in failure_keywords:
-                if keyword in page_content:
-                    logger.info(f"【{self.pure_user_id}】页面内容包含失败关键词: {keyword}")
-                    found_failure = True
+            for label, ctx in contexts:
+                try:
+                    content = ctx.content()
+                except Exception:
+                    continue
+
+                for keyword in failure_keywords:
+                    if keyword in content:
+                        logger.info(f"【{self.pure_user_id}】{label}内容包含失败关键词: {keyword}")
+                        found_failure = True
+                        break
+                if found_failure:
                     break
             
             if found_failure:
                 logger.info(f"【{self.pure_user_id}】检测到验证失败关键词，验证失败")
-                return True
+                # 尝试继续找可点击重试元素，找不到就返回(None)
             
             # 检查各种可能的验证失败提示元素
             failure_selectors = [
@@ -3471,36 +3511,107 @@ class XianyuSliderStealth:
             ]
             
             retry_button = None
-            for selector in failure_selectors:
-                try:
-                    element = self.page.query_selector(selector)
-                    if element and element.is_visible():
-                        # 获取元素文本内容
+            for label, ctx in contexts:
+                for selector in failure_selectors:
+                    try:
+                        element = ctx.query_selector(selector)
+                        if not element:
+                            continue
+
+                        try:
+                            if not element.is_visible():
+                                continue
+                        except Exception:
+                            # 某些句柄可见性检查可能抛错，保守继续使用
+                            pass
+
                         element_text = ""
                         try:
                             element_text = (element.text_content() or "").strip()
-                        except:
+                        except Exception:
                             pass
 
                         # 仅当文本命中失败关键词时才判定失败，避免把通用容器误判为失败
                         if selector.startswith("text=") or any(k in element_text for k in failure_keywords):
-                            logger.info(f"【{self.pure_user_id}】找到验证失败提示: {selector}, 文本: {element_text}")
+                            logger.info(f"【{self.pure_user_id}】在{label}找到验证失败提示: {selector}, 文本: {element_text}")
                             retry_button = element
                             break
                         else:
-                            logger.debug(f"【{self.pure_user_id}】跳过非失败提示元素: {selector}, 文本: {element_text}")
-                except:
-                    continue
+                            logger.debug(f"【{self.pure_user_id}】在{label}跳过非失败提示元素: {selector}, 文本: {element_text}")
+                    except Exception:
+                        continue
+                if retry_button:
+                    break
             
             if retry_button:
                 logger.info(f"【{self.pure_user_id}】检测到验证失败提示元素，验证失败")
-                return True
-            else:
-                logger.info(f"【{self.pure_user_id}】未找到验证失败提示，可能验证成功了")
-                return False
+                return True, retry_button
+
+            if found_failure:
+                logger.info(f"【{self.pure_user_id}】检测到失败关键词但未定位到可点击元素")
+                return True, None
+
+            logger.info(f"【{self.pure_user_id}】未找到验证失败提示，可能验证成功了")
+            return False, None
                 
         except Exception as e:
             logger.error(f"【{self.pure_user_id}】检查验证失败时出错: {e}")
+            return False, None
+
+    def click_retry_button(self, retry_element=None):
+        """点击重试按钮以重置滑块验证。
+
+        Args:
+            retry_element: 失败检测阶段定位到的元素；为空时自动查找。
+
+        Returns:
+            bool: 是否成功触发重试点击。
+        """
+        try:
+            logger.info(f"【{self.pure_user_id}】尝试点击重试按钮...")
+
+            if retry_element is None:
+                retry_selectors = [
+                    "text=验证失败，点击框体重试",
+                    "text=点击框体重试",
+                    "text=请重试",
+                    ".nc-lang-cnt",
+                    "[class*='retry']",
+                    ".captcha-tips",
+                ]
+                for selector in retry_selectors:
+                    try:
+                        element = self.page.query_selector(selector)
+                        if element and element.is_visible():
+                            retry_element = element
+                            logger.info(f"【{self.pure_user_id}】自动找到重试元素: {selector}")
+                            break
+                    except Exception:
+                        continue
+
+            if not retry_element:
+                logger.warning(f"【{self.pure_user_id}】未找到重试元素")
+                return False
+
+            try:
+                retry_element.evaluate("el => el.click()")
+                logger.info(f"【{self.pure_user_id}】✅ 已通过 JavaScript 点击重试元素")
+                time.sleep(random.uniform(0.5, 1.0))
+                return True
+            except Exception as js_error:
+                logger.debug(f"【{self.pure_user_id}】JavaScript 点击失败，回退 element.click: {js_error}")
+
+            try:
+                retry_element.click()
+                logger.info(f"【{self.pure_user_id}】✅ 已通过 element.click 点击重试元素")
+                time.sleep(random.uniform(0.5, 1.0))
+                return True
+            except Exception as click_error:
+                logger.warning(f"【{self.pure_user_id}】点击重试元素失败: {click_error}")
+                return False
+
+        except Exception as e:
+            logger.error(f"【{self.pure_user_id}】点击重试按钮时出错: {e}")
             return False
     
     def _analyze_failure(self, attempt: int, slide_distance: float, trajectory_data: dict):
@@ -3734,7 +3845,8 @@ class XianyuSliderStealth:
                             continue
 
                     # 3.3 检查验证结果（极速模式）
-                    if self.check_verification_success_fast(verification_slider_button):
+                    verification_success, retry_element = self.check_verification_success_fast(verification_slider_button)
+                    if verification_success:
                         logger.info(f"【{self.pure_user_id}】✅ 滑块验证成功! (第{attempt}次-子尝试{sub_idx})")
 
                         # 📊 记录策略成功
@@ -3786,9 +3898,15 @@ class XianyuSliderStealth:
                     )
                     logger.info(f"【{self.pure_user_id}】更新自适应距离偏移: {adaptive_distance_bias:+.2f}px")
 
+                    # 优先点击失败提示里的重试元素；若不可用再回退通用重置
+                    if retry_element is not None:
+                        if not self.click_retry_button(retry_element):
+                            self.click_to_reset_slider()
+
                     # 同一轮还有候选时，优先软重置，不立刻整页刷新
                     if sub_idx < len(distance_candidates):
-                        self.click_to_reset_slider()
+                        if retry_element is None:
+                            self.click_to_reset_slider()
                         time.sleep(random.uniform(0.35, 0.8))
                 
             except Exception as e:

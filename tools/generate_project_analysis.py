@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 Generate comprehensive project analysis docs:
-1) docs/ANALYSIS_INDEX.md
-2) docs/PROJECT_ANALYSIS_SUMMARY.md
-3) docs/API_INTERFACE_ANALYSIS.md
-4) docs/PYTHON_FUNCTION_CATALOG.md
-5) docs/FILE_ANALYSIS.md
+1) docs/analysis/ANALYSIS_INDEX.md
+2) docs/analysis/PROJECT_ANALYSIS_SUMMARY.md
+3) docs/analysis/API_INTERFACE_ANALYSIS.md
+4) docs/analysis/PYTHON_FUNCTION_CATALOG.md
+5) docs/analysis/FILE_ANALYSIS.md
 """
 
 from __future__ import annotations
@@ -474,7 +474,7 @@ def build_docs(root: Path) -> None:
         api_lines.append(
             f"| `{a.method}` | `{a.path}` | `{a.handler}` | `{a.file}` | {a.lineno} | `{a.decorator}` |"
         )
-    write_text(root / "docs" / "API_INTERFACE_ANALYSIS.md", "\n".join(api_lines) + "\n")
+    write_text(root / "docs" / "analysis" / "API_INTERFACE_ANALYSIS.md", "\n".join(api_lines) + "\n")
 
     # write Python function catalog
     file_to_funcs: dict[str, list[FunctionInfo]] = {}
@@ -527,7 +527,7 @@ def build_docs(root: Path) -> None:
                     f"- `{f.qualname}{f.signature}` ({kind}, L{f.lineno}-L{f.end_lineno}) | 装饰器: {deco} | 说明: {doc}"
                 )
             fn_lines.append("")
-    write_text(root / "docs" / "PYTHON_FUNCTION_CATALOG.md", "\n".join(fn_lines) + "\n")
+    write_text(root / "docs" / "analysis" / "PYTHON_FUNCTION_CATALOG.md", "\n".join(fn_lines) + "\n")
 
     # write file analysis
     fa_lines = [
@@ -548,7 +548,7 @@ def build_docs(root: Path) -> None:
         fa_lines.append(
             f"| `{path}` | {r['type']} | {role} | `{r['ext']}` | {r['size']} | {r['lines']} | {summary} |"
         )
-    write_text(root / "docs" / "FILE_ANALYSIS.md", "\n".join(fa_lines) + "\n")
+    write_text(root / "docs" / "analysis" / "FILE_ANALYSIS.md", "\n".join(fa_lines) + "\n")
 
     # summary doc
     top_dirs = sorted(dir_counter.items(), key=lambda x: (-x[1], x[0]))
@@ -616,7 +616,7 @@ def build_docs(root: Path) -> None:
             "",
         ]
     )
-    write_text(root / "docs" / "PROJECT_ANALYSIS_SUMMARY.md", "\n".join(summary_lines) + "\n")
+    write_text(root / "docs" / "analysis" / "PROJECT_ANALYSIS_SUMMARY.md", "\n".join(summary_lines) + "\n")
 
     # index doc
     index_lines = [
@@ -638,7 +638,7 @@ def build_docs(root: Path) -> None:
         "```",
         "",
     ]
-    write_text(root / "docs" / "ANALYSIS_INDEX.md", "\n".join(index_lines) + "\n")
+    write_text(root / "docs" / "analysis" / "ANALYSIS_INDEX.md", "\n".join(index_lines) + "\n")
 
     # optional machine-readable dump
     machine = {
@@ -648,13 +648,13 @@ def build_docs(root: Path) -> None:
         "function_count": len(python_functions),
         "class_count": len(python_classes),
     }
-    write_text(root / "docs" / "analysis_meta.json", json.dumps(machine, ensure_ascii=False, indent=2))
+    write_text(root / "docs" / "analysis" / "analysis_meta.json", json.dumps(machine, ensure_ascii=False, indent=2))
 
 
 def main() -> None:
-    root = Path.cwd()
+    root = Path(__file__).resolve().parent.parent
     build_docs(root)
-    print("Analysis docs generated under docs/")
+    print("Analysis docs generated under docs/analysis/")
 
 
 if __name__ == "__main__":

@@ -298,6 +298,7 @@ build/
 !CONTRIBUTING.md
 !LICENSE.md
 !docs/*.md
+!docs/**/*.md
 
 # 临时配置文件
 *.local.yml
@@ -327,6 +328,7 @@ temp_downloads/
 # 浏览器相关
 .playwright/
 playwright-report/
+playwright/
 test-results/
 playwright/.browsers/
 
@@ -702,6 +704,7 @@ tmp/**
 # 浏览器数据完整覆盖
 .playwright/**
 .playwright-mcp/**
+playwright/**
 DrissionPage/**
 .drission/**
 playwright-report/**
@@ -813,3 +816,17 @@ utils/ws_utils.py
 secure_confirm_ultra.py
 secure_freeshipping_ultra.py
 test_php_stats.py
+
+# Root-level temporary preview artifacts (generated during UI merge/debug)
+/__*.html
+/__*.js
+/__*.png
+/__*.txt
+
+# Keep curated archive subfolders tracked
+!archive/
+archive/*
+!archive/dev-previews/
+!archive/dev-previews/**
+!archive/notes/
+!archive/notes/**

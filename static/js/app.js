@@ -50,6 +50,20 @@ const PENDING_SHIP_AUTO_MESSAGE_DEFAULT_TEMPLATE = '您好，订单已付款成�
 const PROXY_CAPTURE_AUTO_MESSAGE_ENABLED_KEY = 'proxy_capture_auto_message_enabled';
 const PROXY_CAPTURE_AUTO_MESSAGE_TEMPLATE_KEY = 'proxy_capture_auto_message_template';
 const PROXY_CAPTURE_AUTO_MESSAGE_DEFAULT_TEMPLATE = '已收到您的信息，我们将按备注内容处理并尽快发货。';
+const PROXY_CAPTURE_RECENT_DAYS_STORAGE_KEY = 'proxy_capture_recent_days';
+const GOOFISH_RECENT_SHOP_LINKS_KEY = 'goofish_recent_shop_links';
+let goofishLinkParserInitialized = false;
+const goofishLinkState = {
+    cookieId: '',
+    url: '',
+    pageNumber: 1,
+    pageSize: 20,
+    linkType: 'item',
+    hasMore: false
+};
+let goofishReplicateCurrentSessionId = '';
+let goofishReplicatePollingTimer = null;
+const GOOFISH_REPLICATE_TERMINAL_STATUS = new Set(['ready_manual_publish', 'failed']);
 
 // ================================
 // 通用功能 - 菜单切换和导航
@@ -99,6 +113,9 @@ function showSection(sectionName) {
     case 'items':           // 【商品管理菜单】
         loadItems();
         initItemsSearch(); // 确保搜索功能已初始化
+        break;
+    case 'goofish-link':     // 【链接解析菜单】
+        initGoofishLinkParser();
         break;
     case 'items-reply':           // 【商品回复管理菜单】
         loadItemsReplay();
@@ -4494,6 +4511,81 @@ async function clearDefaultReplyRecords(accountId) {
 
 // ==================== AI回复配置相关函数 ====================
 
+let _aiKbDocs = [];
+let _aiKbCurrentCookieId = '';
+let _aiKbSelectedDocIds = new Set();
+let _aiKbUseAllDocs = true;
+
+function _parseAiKbSelectedDocIds(rawValue) {
+    const raw = (rawValue ?? '').toString().trim();
+    if (!raw) {
+        return { useAll: true, ids: new Set() };
+    }
+    try {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) {
+            return { useAll: true, ids: new Set() };
+        }
+        const ids = new Set(
+            parsed
+                .map(v => parseInt(v, 10))
+                .filter(v => Number.isInteger(v) && v > 0)
+        );
+        return { useAll: false, ids };
+    } catch (e) {
+        console.warn('解析知识库选择文档配置失败，已回退为全量加载', e);
+        return { useAll: true, ids: new Set() };
+    }
+}
+
+function _serializeAiKbSelectedDocIds() {
+    if (_aiKbUseAllDocs) {
+        return '';
+    }
+    const ids = Array.from(_aiKbSelectedDocIds)
+        .map(v => parseInt(v, 10))
+        .filter(v => Number.isInteger(v) && v > 0)
+        .sort((a, b) => a - b);
+    return JSON.stringify(ids);
+}
+
+function _isAiKbDocSelected(docId) {
+    const normalized = parseInt(docId, 10);
+    if (!Number.isInteger(normalized) || normalized <= 0) return false;
+    if (_aiKbUseAllDocs) return true;
+    return _aiKbSelectedDocIds.has(normalized);
+}
+
+function selectAllAIKbDocs() {
+    _aiKbUseAllDocs = true;
+    _aiKbSelectedDocIds = new Set();
+    renderAIKnowledgeDocs();
+}
+
+function clearAIKbDocSelection() {
+    _aiKbUseAllDocs = false;
+    _aiKbSelectedDocIds = new Set();
+    renderAIKnowledgeDocs();
+}
+
+function toggleAIKbDocSelection(docId, checked) {
+    const normalized = parseInt(docId, 10);
+    if (!Number.isInteger(normalized) || normalized <= 0) return;
+    if (_aiKbUseAllDocs) {
+        const allIds = _aiKbDocs
+            .map(doc => parseInt(doc.id, 10))
+            .filter(id => Number.isInteger(id) && id > 0);
+        _aiKbSelectedDocIds = new Set(allIds);
+        _aiKbUseAllDocs = false;
+    }
+    if (checked) {
+        _aiKbSelectedDocIds.add(normalized);
+    } else {
+        _aiKbSelectedDocIds.delete(normalized);
+    }
+    renderAIKnowledgeDocs();
+}
+
 // 配置AI回复
 async function configAIReply(accountId) {
     try {
@@ -4527,6 +4619,19 @@ async function configAIReply(accountId) {
     document.getElementById('maxDiscountPercent').value = settings.max_discount_percent;
     document.getElementById('maxDiscountAmount').value = settings.max_discount_amount;
     document.getElementById('maxBargainRounds').value = settings.max_bargain_rounds;
+    const kbEnabledEl = document.getElementById('kbEnabled');
+    if (kbEnabledEl) kbEnabledEl.checked = Boolean(settings.kb_enabled);
+    const kbTopKEl = document.getElementById('kbTopK');
+    if (kbTopKEl) kbTopKEl.value = settings.kb_top_k || 3;
+    const kbSelection = _parseAiKbSelectedDocIds(settings.kb_selected_doc_ids);
+    _aiKbUseAllDocs = kbSelection.useAll;
+    _aiKbSelectedDocIds = kbSelection.ids;
+    const webSearchEnabledEl = document.getElementById('webSearchEnabled');
+    if (webSearchEnabledEl) webSearchEnabledEl.checked = Boolean(settings.web_search_enabled);
+    const webSearchTopKEl = document.getElementById('webSearchTopK');
+    if (webSearchTopKEl) webSearchTopKEl.value = settings.web_search_top_k || 3;
+    const webSearchTimeoutEl = document.getElementById('webSearchTimeoutSec');
+    if (webSearchTimeoutEl) webSearchTimeoutEl.value = settings.web_search_timeout_sec || 6;
     // 解析自定义提示词 JSON，填入三个独立文本框
     let prompts = {};
     if (settings.custom_prompts) {
@@ -4540,6 +4645,8 @@ async function configAIReply(accountId) {
     toggleAIReplySettings();
     updateApiUrlPreview();
     await loadAIPresets();
+    _aiKbCurrentCookieId = accountId;
+    await loadAIKnowledgeDocs(accountId);
 
     // 显示模态框
     const modal = new bootstrap.Modal(document.getElementById('aiReplyConfigModal'));
@@ -4655,6 +4762,12 @@ async function saveAIReplyConfig() {
         max_discount_percent: parseInt(document.getElementById('maxDiscountPercent').value),
         max_discount_amount: parseInt(document.getElementById('maxDiscountAmount').value),
         max_bargain_rounds: parseInt(document.getElementById('maxBargainRounds').value),
+        kb_enabled: Boolean(document.getElementById('kbEnabled')?.checked),
+        kb_top_k: Math.max(1, Math.min(10, parseInt(document.getElementById('kbTopK')?.value || '3', 10) || 3)),
+        kb_selected_doc_ids: _serializeAiKbSelectedDocIds(),
+        web_search_enabled: Boolean(document.getElementById('webSearchEnabled')?.checked),
+        web_search_top_k: Math.max(1, Math.min(8, parseInt(document.getElementById('webSearchTopK')?.value || '3', 10) || 3)),
+        web_search_timeout_sec: Math.max(3, Math.min(20, parseInt(document.getElementById('webSearchTimeoutSec')?.value || '6', 10) || 6)),
         custom_prompts: customPromptsJson
     };
 
@@ -4680,6 +4793,173 @@ async function saveAIReplyConfig() {
     } catch (error) {
     console.error('保存AI回复配置失败:', error);
     showToast('保存AI回复配置失败', 'danger');
+    }
+}
+
+async function loadAIKnowledgeDocs(accountId) {
+    const listEl = document.getElementById('aiKbDocList');
+    if (!listEl) return;
+    if (!accountId) {
+        listEl.innerHTML = '<div class="text-muted">请先选择账号</div>';
+        return;
+    }
+
+    try {
+        const result = await fetchJSON(`${apiBase}/ai-kb/${encodeURIComponent(accountId)}/documents`);
+        _aiKbDocs = Array.isArray(result?.data) ? result.data : [];
+        if (!_aiKbUseAllDocs) {
+            const validIds = new Set(
+                _aiKbDocs
+                    .map(doc => parseInt(doc.id, 10))
+                    .filter(id => Number.isInteger(id) && id > 0)
+            );
+            _aiKbSelectedDocIds = new Set(
+                Array.from(_aiKbSelectedDocIds).filter(id => validIds.has(id))
+            );
+        }
+        renderAIKnowledgeDocs();
+    } catch (error) {
+        console.error('加载AI知识库文档失败:', error);
+        listEl.innerHTML = '<div class="text-danger">加载知识库文档失败，请稍后重试</div>';
+    }
+}
+
+function renderAIKnowledgeDocs() {
+    const listEl = document.getElementById('aiKbDocList');
+    if (!listEl) return;
+
+    if (!_aiKbDocs.length) {
+        listEl.innerHTML = '<div class="text-muted">暂无知识库文档</div>';
+        return;
+    }
+
+    const selectedCount = _aiKbUseAllDocs
+        ? _aiKbDocs.length
+        : _aiKbDocs.filter(doc => _isAiKbDocSelected(doc.id)).length;
+
+    listEl.innerHTML = _aiKbDocs.map(doc => {
+        const content = (doc.content || '').replace(/\s+/g, ' ').trim();
+        const preview = content.length > 120 ? `${content.slice(0, 120)}...` : content;
+        const updatedAt = doc.updated_at || doc.created_at || '-';
+        const docId = parseInt(doc.id, 10);
+        const isSelected = _isAiKbDocSelected(docId);
+        const statusBadge = doc.enabled
+            ? '<span class="badge bg-success-subtle text-success-emphasis border border-success-subtle">启用</span>'
+            : '<span class="badge bg-secondary-subtle text-secondary-emphasis border border-secondary-subtle">停用</span>';
+        return `
+            <div class="border rounded p-2 mb-2">
+                <div class="d-flex justify-content-between align-items-start gap-2">
+                    <div class="me-2 flex-grow-1">
+                        <div class="d-flex align-items-center gap-2 mb-1">
+                            <span class="fw-semibold">${escapeHtml(doc.title || '未命名文档')}</span>
+                            ${statusBadge}
+                            <div class="form-check form-check-inline mb-0 ms-2">
+                                <input class="form-check-input" type="checkbox" id="aiKbDocSelect-${docId}" ${isSelected ? 'checked' : ''} onchange="toggleAIKbDocSelection(${docId}, this.checked)">
+                                <label class="form-check-label small" for="aiKbDocSelect-${docId}">当前账号加载</label>
+                            </div>
+                        </div>
+                        <div class="small text-muted">更新时间：${escapeHtml(updatedAt)} · 字数：${doc.content_length || content.length || 0}</div>
+                        <div class="small text-body-secondary mt-1">${escapeHtml(preview || '(空内容)')}</div>
+                    </div>
+                    <div class="btn-group btn-group-sm" role="group">
+                        <button type="button" class="btn btn-outline-primary" onclick="openAIKbDocEditor(${doc.id})">编辑</button>
+                        <button type="button" class="btn btn-outline-danger" onclick="deleteAIKbDocument(${doc.id})">删除</button>
+                    </div>
+                </div>
+            </div>
+        `;
+    }).join('') + `
+        <div class="small text-muted mt-2">
+            当前账号已选择 ${selectedCount}/${_aiKbDocs.length} 篇文档（${_aiKbUseAllDocs ? '全量加载模式' : '选择性加载模式'}）
+        </div>
+    `;
+}
+
+function openAIKbDocEditor(docId = null) {
+    const modalEl = document.getElementById('aiKbDocModal');
+    if (!modalEl) return;
+
+    const idEl = document.getElementById('aiKbDocId');
+    const titleEl = document.getElementById('aiKbDocTitle');
+    const contentEl = document.getElementById('aiKbDocContent');
+    const enabledEl = document.getElementById('aiKbDocEnabled');
+
+    const targetDoc = docId ? _aiKbDocs.find(item => Number(item.id) === Number(docId)) : null;
+    idEl.value = targetDoc ? targetDoc.id : '';
+    titleEl.value = targetDoc ? (targetDoc.title || '') : '';
+    contentEl.value = targetDoc ? (targetDoc.content || '') : '';
+    enabledEl.checked = targetDoc ? Boolean(targetDoc.enabled) : true;
+
+    const modal = new bootstrap.Modal(modalEl);
+    modal.show();
+}
+
+async function saveAIKbDocument() {
+    const accountId = _aiKbCurrentCookieId || document.getElementById('aiConfigAccountId')?.value;
+    if (!accountId) {
+        showToast('请先选择账号', 'warning');
+        return;
+    }
+
+    const docId = document.getElementById('aiKbDocId')?.value?.trim();
+    const title = document.getElementById('aiKbDocTitle')?.value?.trim() || '';
+    const content = document.getElementById('aiKbDocContent')?.value?.trim() || '';
+    const enabled = Boolean(document.getElementById('aiKbDocEnabled')?.checked);
+
+    if (!title) {
+        showToast('请输入文档标题', 'warning');
+        return;
+    }
+    if (!content) {
+        showToast('请输入文档内容', 'warning');
+        return;
+    }
+
+    const url = docId
+        ? `${apiBase}/ai-kb/${encodeURIComponent(accountId)}/documents/${docId}`
+        : `${apiBase}/ai-kb/${encodeURIComponent(accountId)}/documents`;
+
+    try {
+        await fetchJSON(url, {
+            method: docId ? 'PUT' : 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title, content, enabled })
+        });
+
+        showToast(docId ? '知识库文档更新成功' : '知识库文档创建成功', 'success');
+        const modalEl = document.getElementById('aiKbDocModal');
+        const modal = bootstrap.Modal.getInstance(modalEl);
+        if (modal) modal.hide();
+        await loadAIKnowledgeDocs(accountId);
+    } catch (error) {
+        console.error('保存AI知识库文档失败:', error);
+        showToast(`保存失败: ${error.message || error}`, 'danger');
+    }
+}
+
+async function deleteAIKbDocument(docId) {
+    if (!docId) return;
+    const accountId = _aiKbCurrentCookieId || document.getElementById('aiConfigAccountId')?.value;
+    if (!accountId) {
+        showToast('请先选择账号', 'warning');
+        return;
+    }
+
+    const targetDoc = _aiKbDocs.find(item => Number(item.id) === Number(docId));
+    const title = targetDoc?.title || '该文档';
+    if (!confirm(`确定删除知识库文档“${title}”吗？`)) {
+        return;
+    }
+
+    try {
+        await fetchJSON(`${apiBase}/ai-kb/${encodeURIComponent(accountId)}/documents/${docId}`, {
+            method: 'DELETE'
+        });
+        showToast('知识库文档删除成功', 'success');
+        await loadAIKnowledgeDocs(accountId);
+    } catch (error) {
+        console.error('删除AI知识库文档失败:', error);
+        showToast(`删除失败: ${error.message || error}`, 'danger');
     }
 }
 
@@ -4740,6 +5020,84 @@ async function testAIReply() {
     showToast('测试AI回复失败', 'danger');
     } finally {
     if (testBtn) { testBtn.disabled = false; testBtn.textContent = '测试回复'; }
+    }
+}
+
+// 测试联网搜索
+async function testAIWebSearch() {
+    const testBtn = document.querySelector('[onclick="testAIWebSearch()"]');
+    if (testBtn && testBtn.disabled) return;
+    if (testBtn) {
+        testBtn.disabled = true;
+        testBtn.textContent = '测试中...';
+    }
+
+    try {
+        const accountId = document.getElementById('aiConfigAccountId').value;
+        const testMessage = (document.getElementById('testMessage').value || '').trim();
+        if (!testMessage) {
+            showToast('请输入测试消息，作为搜索关键词', 'warning');
+            return;
+        }
+        if (!Boolean(document.getElementById('webSearchEnabled')?.checked)) {
+            showToast('请先开启“联网搜索增强”开关', 'warning');
+            return;
+        }
+
+        const response = await fetch(`${apiBase}/ai-web-search-test/${accountId}`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${authToken}`
+            },
+            body: JSON.stringify({
+                query: testMessage,
+                top_k: Math.max(1, Math.min(8, parseInt(document.getElementById('webSearchTopK')?.value || '3', 10) || 3)),
+                timeout_sec: Math.max(3, Math.min(20, parseInt(document.getElementById('webSearchTimeoutSec')?.value || '6', 10) || 6)),
+            })
+        });
+
+        const container = document.getElementById('testWebSearchResult');
+        const contentEl = document.getElementById('testWebSearchContent');
+        if (container) container.style.display = 'block';
+
+        if (response.ok) {
+            const result = await response.json();
+            const rows = Array.isArray(result?.data) ? result.data : [];
+            if (!rows.length) {
+                contentEl.innerHTML = '<div class="text-muted">未检索到结果</div>';
+            } else {
+                contentEl.innerHTML = rows.map((row, idx) => {
+                    const title = escapeHtml(row.title || `结果${idx + 1}`);
+                    const url = escapeHtml(row.url || '');
+                    const snippet = escapeHtml(row.snippet || '');
+                    return `
+                        <div class="border rounded p-2 mb-2">
+                            <div class="fw-semibold mb-1">${idx + 1}. ${title}</div>
+                            <div class="small mb-1"><a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a></div>
+                            <div class="small text-muted">${snippet}</div>
+                        </div>
+                    `;
+                }).join('');
+            }
+            showToast(`联网搜索完成，命中 ${result.count || 0} 条`, 'success');
+        } else {
+            const err = await response.text();
+            contentEl.innerHTML = `<span class="text-danger">测试失败: ${escapeHtml(err)}</span>`;
+            showToast(`联网搜索测试失败: ${err}`, 'danger');
+        }
+    } catch (error) {
+        console.error('测试联网搜索失败:', error);
+        const contentEl = document.getElementById('testWebSearchContent');
+        if (contentEl) contentEl.innerHTML = `<span class="text-danger">测试失败: ${escapeHtml(error.message || String(error))}</span>`;
+        const container = document.getElementById('testWebSearchResult');
+        if (container) container.style.display = 'block';
+        showToast('测试联网搜索失败', 'danger');
+    } finally {
+        if (testBtn) {
+            testBtn.disabled = false;
+            testBtn.textContent = '测试联网搜索';
+        }
     }
 }
 
@@ -7985,14 +8343,12 @@ const DEFAULT_MENU_ITEMS = [
     { id: 'items', name: '商品管理', icon: 'bi-box-seam', required: false },
     { id: 'orders', name: '订单管理', icon: 'bi-receipt-cutoff', required: false },
     { id: 'auto-reply', name: '自动回复', icon: 'bi-chat-left-text', required: false },
-    { id: 'items-reply', name: '指定商品回复', icon: 'bi-chat-left-text', required: false },
     { id: 'cards', name: '卡券管理', icon: 'bi-credit-card', required: false },
     { id: 'auto-delivery', name: '自动发货', icon: 'bi-truck', required: false },
     { id: 'notification-channels', name: '通知渠道', icon: 'bi-bell', required: false },
     { id: 'message-notifications', name: '消息通知', icon: 'bi-chat-dots', required: false },
     { id: 'online-im', name: '在线客服', icon: 'bi-headset', required: false },
     { id: 'system-settings', name: '系统设置', icon: 'bi-gear', required: true },
-    { id: 'about', name: '关于', icon: 'bi-info-circle', required: true }
 ];
 
 // 当前菜单设置
@@ -12560,6 +12916,155 @@ async function pauseProxyCaptureKeywords() {
     }
 }
 
+function initProxyCaptureRecentDaysSelector() {
+    const select = document.getElementById('proxyCaptureRecentDays');
+    if (!select) return;
+
+    const savedDays = parseInt(localStorage.getItem(PROXY_CAPTURE_RECENT_DAYS_STORAGE_KEY) || '', 10);
+    if (!Number.isFinite(savedDays) || savedDays <= 0) {
+        return;
+    }
+
+    const optionValues = Array.from(select.options || []).map(option => option.value);
+    if (optionValues.includes(String(savedDays))) {
+        select.value = String(savedDays);
+    }
+}
+
+function getProxyCaptureRecentDays() {
+    const select = document.getElementById('proxyCaptureRecentDays');
+    if (!select) return 3;
+
+    const parsed = parseInt(select.value, 10);
+    const normalized = Number.isFinite(parsed) ? Math.max(1, Math.min(parsed, 365)) : 3;
+    const optionValues = Array.from(select.options || []).map(option => option.value);
+    if (optionValues.includes(String(normalized))) {
+        select.value = String(normalized);
+    }
+    return normalized;
+}
+
+function renderRecentProxyCaptureRecords(records = [], options = {}) {
+    const listEl = document.getElementById('proxyCaptureRecentRecordsList');
+    const countEl = document.getElementById('proxyCaptureRecentRecordsCount');
+    if (!listEl || !countEl) return;
+
+    const safeRecords = Array.isArray(records) ? records : [];
+    const days = Math.max(1, Number(options.days) || 3);
+    const cookieId = String(options.cookieId || '').trim();
+    const cookieHint = cookieId ? `（账号：${escapeHtml(cookieId)}）` : '';
+
+    countEl.textContent = `${safeRecords.length} 条`;
+
+    if (safeRecords.length === 0) {
+        listEl.innerHTML = `
+            <div class="text-muted">最近 ${days} 天${cookieHint}暂无采集记录。</div>
+            <div class="small text-muted mt-1">仅当订单处于“待发货”阶段且买家消息命中采集关键词时，才会产生采集记录。</div>
+        `;
+        return;
+    }
+
+    const maxDisplay = 30;
+    const displayRecords = safeRecords.slice(0, maxDisplay);
+
+    listEl.innerHTML = displayRecords.map(record => {
+        const orderIdRaw = String(record.order_id || '').trim();
+        const orderId = escapeHtml(orderIdRaw || '-');
+        const encodedOrderId = encodeURIComponent(orderIdRaw);
+        const buyerNick = escapeHtml(record.buyer_nick || record.buyer_id || '-');
+        const accountId = escapeHtml(record.cookie_id || '-');
+        const createdAt = escapeHtml(formatDateTime(record.created_at));
+        const statusText = escapeHtml(getOrderStatusText(record.order_status || 'unknown'));
+        const summary = escapeHtml(record.summary || record.raw_text || '-');
+        const parsedTags = [
+            record.parsed_account ? `账号:${record.parsed_account}` : '',
+            record.parsed_server ? `区服:${record.parsed_server}` : '',
+            record.parsed_role ? `角色:${record.parsed_role}` : '',
+            record.parsed_contact ? `联系:${record.parsed_contact}` : '',
+            record.parsed_remark ? `备注:${record.parsed_remark}` : '',
+        ].filter(Boolean);
+        const parsedTagsHtml = parsedTags.length > 0
+            ? `<div class="mt-2">${parsedTags.map(tag => `<span class="badge text-bg-light border me-1 mb-1">${escapeHtml(tag)}</span>`).join('')}</div>`
+            : '';
+        const actionHtml = orderIdRaw
+            ? `<div class="mt-2"><button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" onclick="showOrderProxyInfo(decodeURIComponent('${encodedOrderId}'))">查看订单时间线</button></div>`
+            : '';
+
+        return `
+            <div class="border rounded p-2 mb-2 bg-white">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-1">
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <span class="badge text-bg-light">${statusText}</span>
+                        <span class="fw-semibold">订单 ${orderId}</span>
+                    </div>
+                    <small class="text-muted">${createdAt}</small>
+                </div>
+                <div class="small text-muted mb-1">账号：${accountId} ｜ 买家：${buyerNick}</div>
+                <div class="small" style="word-break: break-word;">${summary}</div>
+                ${parsedTagsHtml}
+                ${actionHtml}
+            </div>
+        `;
+    }).join('');
+
+    if (safeRecords.length > maxDisplay) {
+        listEl.insertAdjacentHTML(
+            'beforeend',
+            `<div class="small text-muted">仅展示最新 ${maxDisplay} 条，当前窗口共返回 ${safeRecords.length} 条记录。</div>`
+        );
+    }
+}
+
+async function loadRecentProxyCaptureRecords(limit = 120) {
+    const listEl = document.getElementById('proxyCaptureRecentRecordsList');
+    const countEl = document.getElementById('proxyCaptureRecentRecordsCount');
+    if (!listEl || !countEl) return;
+
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 120, 200));
+    const recentDays = getProxyCaptureRecentDays();
+    const cookieFilter = (document.getElementById('orderCookieFilter')?.value || '').trim();
+    localStorage.setItem(PROXY_CAPTURE_RECENT_DAYS_STORAGE_KEY, String(recentDays));
+
+    listEl.innerHTML = `
+        <div class="d-flex align-items-center text-muted">
+            <span class="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span>
+            <span>加载采集记录中...</span>
+        </div>
+    `;
+
+    try {
+        const params = new URLSearchParams();
+        params.set('limit', String(safeLimit));
+        params.set('days', String(recentDays));
+        if (cookieFilter) {
+            params.set('cookie_id', cookieFilter);
+        }
+
+        const response = await fetch(`${apiBase}/api/proxy-info/recent?${params.toString()}`, {
+            headers: {
+                'Authorization': `Bearer ${authToken}`
+            }
+        });
+
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.success === false) {
+            throw new Error(data.detail || data.message || `HTTP ${response.status}`);
+        }
+
+        const records = Array.isArray(data.data) ? data.data : [];
+        renderRecentProxyCaptureRecords(records, {
+            days: recentDays,
+            cookieId: cookieFilter
+        });
+    } catch (error) {
+        console.error('加载采集记录失败:', error);
+        countEl.textContent = '0 条';
+        listEl.innerHTML = `
+            <div class="text-danger">加载采集记录失败：${escapeHtml(error.message || '未知错误')}</div>
+        `;
+    }
+}
+
 // 加载API安全设置
 async function loadAPISecuritySettings() {
     try {
@@ -13201,12 +13706,14 @@ async function loadOrders() {
     try {
         // 先加载Cookie列表用于筛选
         await loadOrderCookieFilter();
+        initProxyCaptureRecentDaysSelector();
 
         // 加载订单列表与待发货信息采集设置
         await Promise.all([
             refreshOrdersData(),
             loadProxyCaptureKeywordSettings(),
-            loadPaidStageAutoMessageSettings()
+            loadPaidStageAutoMessageSettings(),
+            loadRecentProxyCaptureRecords()
         ]);
 
         startOrdersStream();
@@ -13356,7 +13863,10 @@ async function loadAllOrders() {
 
 // 根据Cookie加载订单
 async function loadOrdersByCookie() {
-    await refreshOrdersData();
+    await Promise.all([
+        refreshOrdersData(),
+        loadRecentProxyCaptureRecords()
+    ]);
 }
 
 // 筛选订单
@@ -13690,7 +14200,31 @@ async function refreshOrders() {
     showToast(`订单列表已刷新（最近${recentDays}天）`, 'success');
 }
 
-async function syncRecentOrdersBeforeReload() {
+async function forceSellerFallbackSync() {
+    const recentDays = getOrderRecentDays();
+    try {
+        const summary = await syncRecentOrdersBeforeReload({
+            forceSellerFallback: true,
+            silent: true
+        });
+        await refreshOrdersData();
+        const fallbackDiscovered = Number(summary?.seller_fallback_discovered || 0);
+        const fallbackNew = Number(summary?.seller_fallback_new || 0);
+        const fallbackProcessed = Number(summary?.seller_fallback_processed || 0);
+        showToast(
+            `已触发官方页兜底抓单（最近${recentDays}天）：发现${fallbackDiscovered}条，新入库${fallbackNew}条，详情同步${fallbackProcessed}条`,
+            'info'
+        );
+    } catch (error) {
+        console.error('官方页兜底抓单失败:', error);
+        showToast(`官方页兜底抓单失败：${error.message || '未知错误'}`, 'warning');
+    }
+}
+
+async function syncRecentOrdersBeforeReload(options = {}) {
+    const opts = options || {};
+    const forceSellerFallback = Boolean(opts.forceSellerFallback);
+    const silent = Boolean(opts.silent);
     try {
         const cookieFilter = document.getElementById('orderCookieFilter')?.value || '';
         const recentDays = getOrderRecentDays();
@@ -13700,6 +14234,9 @@ async function syncRecentOrdersBeforeReload() {
         };
         if (cookieFilter) {
             payload.cookie_id = cookieFilter;
+        }
+        if (forceSellerFallback) {
+            payload.force_seller_fallback = true;
         }
 
         const response = await fetch(`${apiBase}/api/orders/sync-recent`, {
@@ -13721,13 +14258,24 @@ async function syncRecentOrdersBeforeReload() {
         const processedOrders = Number(summary.processed_orders || 0);
         const discoveredOrders = Number(summary.discovered_orders || 0);
         const newOrders = Number(summary.new_orders || 0);
+        const fallbackDiscovered = Number(summary.seller_fallback_discovered || 0);
+        const fallbackNew = Number(summary.seller_fallback_new || 0);
         const discoverHint = discoveredOrders > 0
             ? `，发现${discoveredOrders}条（新入库${newOrders}条）`
             : '';
-        showToast(`已主动同步最近${recentDays}天订单：${successOrders}/${processedOrders}${discoverHint}`, 'info');
+        const fallbackHint = fallbackDiscovered > 0 || forceSellerFallback
+            ? `，兜底发现${fallbackDiscovered}条（新入库${fallbackNew}条）`
+            : '';
+        if (!silent) {
+            showToast(`已主动同步最近${recentDays}天订单：${successOrders}/${processedOrders}${discoverHint}${fallbackHint}`, 'info');
+        }
+        return summary;
     } catch (error) {
         console.error('同步最近订单失败:', error);
-        showToast(`同步最近订单失败：${error.message || '未知错误'}`, 'warning');
+        if (!silent) {
+            showToast(`同步最近订单失败：${error.message || '未知错误'}`, 'warning');
+        }
+        throw error;
     }
 }
 
@@ -13743,7 +14291,10 @@ async function clearOrderFilters() {
     if (cookieFilter) cookieFilter.value = '';
     if (recentDaysInput) recentDaysInput.value = '7';
 
-    await refreshOrdersData();
+    await Promise.all([
+        refreshOrdersData(),
+        loadRecentProxyCaptureRecords()
+    ]);
     showToast('筛选条件已清空', 'info');
 }
 
@@ -13877,11 +14428,23 @@ async function showOrderProxyInfo(orderId) {
         }
 
         const records = Array.isArray(data.data) ? data.data : [];
-        const timelineHtml = records.length > 0
-            ? records.map(record => {
+        const orderedRecords = [...records].sort((a, b) => {
+            const aTime = parseUtcDateTime(a?.created_at)?.getTime() || 0;
+            const bTime = parseUtcDateTime(b?.created_at)?.getTime() || 0;
+            if (aTime !== bTime) {
+                return aTime - bTime;
+            }
+            const aId = Number(a?.id || 0);
+            const bId = Number(b?.id || 0);
+            return aId - bId;
+        });
+
+        const timelineHtml = orderedRecords.length > 0
+            ? orderedRecords.map((record, index) => {
                 const createdAt = escapeHtml(formatDateTime(record.created_at));
                 const summary = escapeHtml(record.summary || record.raw_text || '-');
                 const rawText = escapeHtml(record.raw_text || '-');
+                const captureIndex = index + 1;
                 const parsedTags = [
                     record.parsed_account ? `账号:${record.parsed_account}` : '',
                     record.parsed_server ? `区服:${record.parsed_server}` : '',
@@ -13893,7 +14456,7 @@ async function showOrderProxyInfo(orderId) {
                 return `
                     <div class="border rounded p-3 mb-2">
                         <div class="d-flex justify-content-between align-items-start mb-2">
-                            <span class="badge bg-info-subtle text-info-emphasis">采集记录</span>
+                            <span class="badge bg-info-subtle text-info-emphasis">第 ${captureIndex} 次采集</span>
                             <small class="text-muted">${createdAt}</small>
                         </div>
                         <div class="mb-2"><strong>摘要：</strong>${summary}</div>
@@ -13928,7 +14491,7 @@ async function showOrderProxyInfo(orderId) {
                                     <div class="text-muted small">订单ID</div>
                                     <div class="fw-semibold">${escapeHtml(orderId)}</div>
                                 </div>
-                                <span class="badge bg-primary">共 ${records.length} 条</span>
+                                <span class="badge bg-primary">共 ${orderedRecords.length} 条</span>
                             </div>
                             ${timelineHtml}
                         </div>
@@ -18391,6 +18954,739 @@ function loadOnlineIm() {
         const realSrc = iframe.dataset.src || 'https://www.goofish.com/im';
         iframe.src = realSrc;
     }
+}
+
+// ==================== 闲鱼链接解析 ====================
+function initGoofishLinkParser() {
+    const form = document.getElementById('goofishLinkParseForm');
+    if (!form) return;
+
+    if (!goofishLinkParserInitialized) {
+        form.addEventListener('submit', handleGoofishLinkParseSubmit);
+
+        const prevBtn = document.getElementById('goofishLinkPrevPage');
+        if (prevBtn) {
+            prevBtn.addEventListener('click', () => {
+                if (goofishLinkState.pageNumber > 1) {
+                    submitGoofishLinkParse(goofishLinkState.pageNumber - 1);
+                }
+            });
+        }
+
+        const nextBtn = document.getElementById('goofishLinkNextPage');
+        if (nextBtn) {
+            nextBtn.addEventListener('click', () => {
+                if (goofishLinkState.hasMore) {
+                    submitGoofishLinkParse(goofishLinkState.pageNumber + 1);
+                }
+            });
+        }
+
+        const clearBtn = document.getElementById('goofishRecentShopClearBtn');
+        if (clearBtn) {
+            clearBtn.addEventListener('click', clearRecentShopLinks);
+        }
+
+        const logsRefreshBtn = document.getElementById('goofishReplicateLogsRefreshBtn');
+        if (logsRefreshBtn) {
+            logsRefreshBtn.addEventListener('click', () => loadGoofishReplicateLogs(20));
+        }
+
+        const resultPanel = document.getElementById('goofishLinkResultPanel');
+        if (resultPanel) {
+            resultPanel.addEventListener('click', event => {
+                const target = event.target instanceof Element ? event.target.closest('.goofish-replicate-btn') : null;
+                if (!target) return;
+
+                const itemId = String(target.dataset.itemId || '').trim();
+                const itemUrl = String(target.dataset.itemUrl || '').trim();
+                const categoryId = String(target.dataset.categoryId || '').trim();
+
+                startGoofishReplicateFromItem({
+                    item_id: itemId,
+                    item_url: itemUrl,
+                    category_id: categoryId
+                });
+            });
+        }
+
+        goofishLinkParserInitialized = true;
+    }
+
+    loadGoofishLinkCookieOptions();
+    renderRecentShopLinks();
+    loadGoofishReplicateLogs(20);
+}
+
+async function loadGoofishLinkCookieOptions() {
+    const cookieSelect = document.getElementById('goofishLinkCookieSelect');
+    if (!cookieSelect) return;
+
+    cookieSelect.innerHTML = '<option value="">请选择账号</option>';
+
+    try {
+        const token = authToken || localStorage.getItem('auth_token');
+        const response = await fetch(`${apiBase}/cookies/details`, {
+            headers: {
+                'Authorization': `Bearer ${token}`
+            }
+        });
+
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const cookieList = await response.json();
+        const rows = Array.isArray(cookieList) ? cookieList : [];
+        rows.forEach(cookie => {
+            const cookieId = String(cookie?.id || '').trim();
+            if (!cookieId) return;
+
+            const option = document.createElement('option');
+            option.value = cookieId;
+
+            const remark = String(cookie?.remark || '').trim();
+            const username = String(cookie?.username || '').trim();
+            let label = cookieId;
+            if (remark) {
+                label += ` (${remark})`;
+            } else if (username) {
+                label += ` (${username})`;
+            }
+            option.textContent = label;
+            cookieSelect.appendChild(option);
+        });
+
+        if (goofishLinkState.cookieId && rows.some(row => String(row?.id || '') === goofishLinkState.cookieId)) {
+            cookieSelect.value = goofishLinkState.cookieId;
+        }
+    } catch (error) {
+        console.error('加载链接解析账号列表失败:', error);
+        setGoofishLinkStatus('加载账号列表失败，请稍后重试', 'danger');
+    }
+}
+
+async function handleGoofishLinkParseSubmit(event) {
+    event.preventDefault();
+
+    const cookieId = String(document.getElementById('goofishLinkCookieSelect')?.value || '').trim();
+    const url = String(document.getElementById('goofishLinkUrlInput')?.value || '').trim();
+    const pageNumberRaw = parseInt(String(document.getElementById('goofishLinkPageNumber')?.value || '1'), 10);
+    const pageSizeRaw = parseInt(String(document.getElementById('goofishLinkPageSize')?.value || '20'), 10);
+    const pageNumber = Number.isFinite(pageNumberRaw) ? Math.max(1, pageNumberRaw) : 1;
+    const pageSize = Number.isFinite(pageSizeRaw) ? Math.min(50, Math.max(1, pageSizeRaw)) : 20;
+
+    if (!cookieId) {
+        showToast('请先选择账号 Cookie', 'warning');
+        return;
+    }
+
+    if (!url) {
+        showToast('请输入闲鱼链接', 'warning');
+        return;
+    }
+
+    goofishLinkState.cookieId = cookieId;
+    goofishLinkState.url = url;
+    goofishLinkState.pageNumber = pageNumber;
+    goofishLinkState.pageSize = pageSize;
+
+    const pageSizeInput = document.getElementById('goofishLinkPageSize');
+    if (pageSizeInput) {
+        pageSizeInput.value = String(pageSize);
+    }
+
+    addRecentShopLink(url);
+    await submitGoofishLinkParse(pageNumber);
+}
+
+async function submitGoofishLinkParse(targetPage = 1) {
+    if (!goofishLinkState.cookieId || !goofishLinkState.url) return;
+
+    goofishLinkState.pageNumber = Math.max(1, Number(targetPage) || 1);
+    const pageNumberInput = document.getElementById('goofishLinkPageNumber');
+    if (pageNumberInput) {
+        pageNumberInput.value = String(goofishLinkState.pageNumber);
+    }
+
+    const parseBtn = document.getElementById('goofishLinkParseBtn');
+    if (parseBtn) {
+        parseBtn.disabled = true;
+        parseBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>解析中...';
+    }
+
+    setGoofishLinkStatus('正在解析链接，请稍候...', 'info');
+
+    try {
+        const token = authToken || localStorage.getItem('auth_token');
+        const response = await fetch(`${apiBase}/goofish/link/parse`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${token}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                cookie_id: goofishLinkState.cookieId,
+                url: goofishLinkState.url,
+                page_number: goofishLinkState.pageNumber,
+                page_size: goofishLinkState.pageSize
+            })
+        });
+
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.success === false) {
+            throw new Error(data.detail || data.message || `HTTP ${response.status}`);
+        }
+
+        renderGoofishLinkResult(data);
+        setGoofishLinkStatus('解析成功', 'success');
+    } catch (error) {
+        console.error('链接解析失败:', error);
+        resetGoofishLinkResult();
+        setGoofishLinkStatus(error.message || '链接解析失败', 'danger');
+    } finally {
+        if (parseBtn) {
+            parseBtn.disabled = false;
+            parseBtn.innerHTML = '<i class="bi bi-search me-1"></i>解析';
+        }
+    }
+}
+
+function setGoofishLinkStatus(message, type = 'info') {
+    const statusEl = document.getElementById('goofishLinkStatus');
+    if (!statusEl) return;
+
+    statusEl.classList.remove('d-none', 'alert-info', 'alert-success', 'alert-warning', 'alert-danger');
+    statusEl.classList.add(`alert-${type}`);
+    statusEl.textContent = String(message || '');
+}
+
+function resetGoofishLinkResult() {
+    const panel = document.getElementById('goofishLinkResultPanel');
+    const itemView = document.getElementById('goofishLinkItemView');
+    const shopView = document.getElementById('goofishLinkShopView');
+    const itemCard = document.getElementById('goofishLinkItemCard');
+    const shopGrid = document.getElementById('goofishLinkShopGrid');
+    const meta = document.getElementById('goofishLinkParsedMeta');
+    const pageInfo = document.getElementById('goofishLinkPageInfo');
+    const prevBtn = document.getElementById('goofishLinkPrevPage');
+    const nextBtn = document.getElementById('goofishLinkNextPage');
+
+    if (panel) panel.classList.add('d-none');
+    if (itemView) itemView.classList.add('d-none');
+    if (shopView) shopView.classList.add('d-none');
+    if (itemCard) itemCard.innerHTML = '';
+    if (shopGrid) shopGrid.innerHTML = '';
+    if (meta) meta.innerHTML = '';
+    if (pageInfo) pageInfo.textContent = '';
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+}
+
+function renderGoofishLinkResult(payload) {
+    const panel = document.getElementById('goofishLinkResultPanel');
+    const itemView = document.getElementById('goofishLinkItemView');
+    const shopView = document.getElementById('goofishLinkShopView');
+    const parsedMeta = document.getElementById('goofishLinkParsedMeta');
+    if (!panel || !itemView || !shopView) return;
+
+    const linkType = String(payload?.link_type || '');
+    const parsed = payload?.parsed || {};
+    const data = payload?.data || {};
+
+    panel.classList.remove('d-none');
+    itemView.classList.add('d-none');
+    shopView.classList.add('d-none');
+
+    if (parsedMeta) {
+        const linkTypeText = linkType === 'item' ? '商品链接' : '店铺链接';
+        const targetText = linkType === 'item'
+            ? `商品ID：${escapeHtml(parsed.item_id || '-')}`
+            : `店铺ID：${escapeHtml(parsed.user_id || '-')}`;
+        const normalizedUrl = String(parsed.normalized_url || '').trim();
+        const normalizedHtml = normalizedUrl
+            ? `<a href="${escapeHtml(normalizedUrl)}" target="_blank" rel="noopener noreferrer">标准化链接</a>`
+            : '<span class="text-muted">标准化链接：-</span>';
+
+        parsedMeta.innerHTML = `
+            <strong>解析类型：</strong>${escapeHtml(linkTypeText)}
+            <span class="mx-2">|</span>
+            <strong>${targetText}</strong>
+            <span class="mx-2">|</span>
+            ${normalizedHtml}
+        `;
+    }
+
+    if (linkType === 'item') {
+        goofishLinkState.linkType = 'item';
+        goofishLinkState.hasMore = false;
+        renderGoofishItemResult(data);
+        itemView.classList.remove('d-none');
+        setGoofishLinkPagination(1, false, 0);
+        return;
+    }
+
+    goofishLinkState.linkType = 'shop';
+    addRecentShopLink(parsed.normalized_url || goofishLinkState.url || '');
+    renderGoofishShopResult(data);
+    shopView.classList.remove('d-none');
+}
+
+function renderGoofishItemResult(item) {
+    const itemCard = document.getElementById('goofishLinkItemCard');
+    if (!itemCard) return;
+
+    const title = String(item?.title || '未获取到标题');
+    const description = String(item?.description || '');
+    const copywriting = String(item?.copywriting || [title, description].filter(Boolean).join('\n'));
+    const imageUrl = String(item?.main_image || (Array.isArray(item?.images) ? item.images[0] : '') || 'https://via.placeholder.com/900x520?text=No+Image');
+    const priceText = String(item?.price || '价格待确认');
+    const itemUrl = String(item?.item_url || '#');
+    const itemId = String(item?.item_id || '').trim();
+    const categoryId = String(item?.category_id || '').trim();
+
+    itemCard.innerHTML = `
+        <div class="goofish-link-item-card">
+            <div class="goofish-link-item-image-wrap">
+                <img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(title)}" onerror="this.src='https://via.placeholder.com/900x520?text=No+Image'">
+            </div>
+            <div class="goofish-link-item-body">
+                <h5 class="mb-2">${escapeHtml(title)}</h5>
+                <div class="goofish-link-item-price mb-2">${escapeHtml(priceText)}</div>
+                <div class="text-muted small mb-3" style="white-space: pre-line;">${escapeHtml(copywriting || title)}</div>
+                <div class="goofish-replicate-actions">
+                    <a href="${escapeHtml(itemUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline-primary btn-sm">
+                        <i class="bi bi-box-arrow-up-right me-1"></i>打开商品链接
+                    </a>
+                    <button
+                        type="button"
+                        class="btn btn-success btn-sm goofish-replicate-btn"
+                        data-item-id="${escapeHtml(itemId)}"
+                        data-item-url="${escapeHtml(itemUrl)}"
+                        data-category-id="${escapeHtml(categoryId)}"
+                    >
+                        <i class="bi bi-files me-1"></i>复刻发布
+                    </button>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+function renderGoofishShopResult(data) {
+    const shopGrid = document.getElementById('goofishLinkShopGrid');
+    if (!shopGrid) return;
+
+    const items = Array.isArray(data?.items) ? data.items : [];
+    shopGrid.innerHTML = '';
+
+    if (items.length === 0) {
+        shopGrid.innerHTML = `
+            <div class="col-12">
+                <div class="alert alert-light border text-center mb-0">该页暂无可展示商品</div>
+            </div>
+        `;
+    } else {
+        items.forEach(item => {
+            const col = document.createElement('div');
+            col.className = 'col-12 col-sm-6 col-lg-4 col-xl-3';
+
+            const title = String(item?.title || '未命名商品');
+            const imageUrl = String(item?.main_image || 'https://via.placeholder.com/480x320?text=No+Image');
+            const priceText = String(item?.price_text || item?.price || '价格待确认');
+            const itemUrl = String(item?.item_url || '#');
+            const itemId = String(item?.item_id || item?.id || '').trim();
+            const categoryId = String(item?.category_id || '').trim();
+
+            col.innerHTML = `
+                <div class="goofish-link-shop-card">
+                    <img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(title)}" class="goofish-link-shop-image" onerror="this.src='https://via.placeholder.com/480x320?text=No+Image'">
+                    <div class="goofish-link-shop-body">
+                        <div class="goofish-link-shop-title" title="${escapeHtml(title)}">${escapeHtml(title)}</div>
+                        <div class="goofish-link-shop-price">${escapeHtml(priceText)}</div>
+                        <div class="goofish-replicate-actions">
+                            <a href="${escapeHtml(itemUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline-primary btn-sm w-100">
+                                <i class="bi bi-eye me-1"></i>查看商品
+                            </a>
+                            <button
+                                type="button"
+                                class="btn btn-success btn-sm w-100 goofish-replicate-btn"
+                                data-item-id="${escapeHtml(itemId)}"
+                                data-item-url="${escapeHtml(itemUrl)}"
+                                data-category-id="${escapeHtml(categoryId)}"
+                            >
+                                <i class="bi bi-files me-1"></i>复刻发布
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            `;
+            shopGrid.appendChild(col);
+        });
+    }
+
+    const pageNumber = Number(data?.page_number || goofishLinkState.pageNumber || 1);
+    const currentCount = Number(data?.current_count || items.length || 0);
+    const hasMore = Boolean(data?.has_more);
+
+    goofishLinkState.pageNumber = pageNumber;
+    goofishLinkState.hasMore = hasMore;
+    setGoofishLinkPagination(pageNumber, hasMore, currentCount);
+}
+
+function setGoofishLinkPagination(pageNumber, hasMore, currentCount) {
+    const pageInfo = document.getElementById('goofishLinkPageInfo');
+    const prevBtn = document.getElementById('goofishLinkPrevPage');
+    const nextBtn = document.getElementById('goofishLinkNextPage');
+
+    if (pageInfo) {
+        if (goofishLinkState.linkType === 'shop') {
+            pageInfo.textContent = `第 ${pageNumber} 页 · 本页 ${currentCount} 条`;
+        } else {
+            pageInfo.textContent = '';
+        }
+    }
+
+    if (prevBtn) prevBtn.disabled = goofishLinkState.linkType !== 'shop' || pageNumber <= 1;
+    if (nextBtn) nextBtn.disabled = goofishLinkState.linkType !== 'shop' || !hasMore;
+}
+
+function getRecentShopLinks() {
+    try {
+        const raw = localStorage.getItem(GOOFISH_RECENT_SHOP_LINKS_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        return parsed.filter(link => typeof link === 'string' && link.trim());
+    } catch (error) {
+        return [];
+    }
+}
+
+function saveRecentShopLinks(links) {
+    try {
+        localStorage.setItem(GOOFISH_RECENT_SHOP_LINKS_KEY, JSON.stringify((links || []).slice(0, 3)));
+    } catch (error) {
+        console.warn('保存最近店铺链接失败:', error);
+    }
+}
+
+function normalizeShopLink(rawUrl) {
+    const text = String(rawUrl || '').trim();
+    if (!text) return '';
+
+    let parsedUrl;
+    try {
+        parsedUrl = new URL(text);
+    } catch (error) {
+        try {
+            parsedUrl = new URL(`https://${text}`);
+        } catch (fallbackError) {
+            return '';
+        }
+    }
+
+    const host = String(parsedUrl.hostname || '').toLowerCase();
+    const path = String(parsedUrl.pathname || '').replace(/\/+$/, '').toLowerCase();
+    if ((host !== 'goofish.com' && !host.endsWith('.goofish.com')) || path !== '/personal') {
+        return '';
+    }
+
+    const userId = parsedUrl.searchParams.get('userId') || parsedUrl.searchParams.get('user_id');
+    if (!userId) return '';
+    return `https://www.goofish.com/personal?userId=${encodeURIComponent(userId)}`;
+}
+
+function addRecentShopLink(rawUrl) {
+    const normalized = normalizeShopLink(rawUrl);
+    if (!normalized) return;
+
+    const links = getRecentShopLinks();
+    const next = [normalized, ...links.filter(link => link !== normalized)].slice(0, 3);
+    saveRecentShopLinks(next);
+    renderRecentShopLinks();
+}
+
+function clearRecentShopLinks() {
+    try {
+        localStorage.removeItem(GOOFISH_RECENT_SHOP_LINKS_KEY);
+    } catch (error) {
+        console.warn('清空最近店铺链接失败:', error);
+    }
+    renderRecentShopLinks();
+}
+
+function applyRecentShopLink(link) {
+    const input = document.getElementById('goofishLinkUrlInput');
+    if (input) {
+        input.value = link;
+    }
+}
+
+function renderRecentShopLinks() {
+    const wrap = document.getElementById('goofishRecentShopLinks');
+    const clearBtn = document.getElementById('goofishRecentShopClearBtn');
+    if (!wrap) return;
+
+    const links = getRecentShopLinks();
+    wrap.innerHTML = '';
+
+    if (links.length === 0) {
+        wrap.innerHTML = '<span class="text-muted small">暂无记录</span>';
+        if (clearBtn) clearBtn.classList.add('d-none');
+        return;
+    }
+
+    if (clearBtn) clearBtn.classList.remove('d-none');
+
+    links.forEach((link, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-outline-secondary btn-sm goofish-recent-shop-btn';
+        btn.title = link;
+        btn.textContent = `店铺${idx + 1}: ${link}`;
+        btn.addEventListener('click', () => applyRecentShopLink(link));
+        wrap.appendChild(btn);
+    });
+}
+
+async function startGoofishReplicateFromItem(itemMeta = {}) {
+    const cookieId = String(document.getElementById('goofishLinkCookieSelect')?.value || goofishLinkState.cookieId || '').trim();
+    const sourceItemId = String(itemMeta?.item_id || '').trim();
+    const sourceUrl = String(itemMeta?.item_url || goofishLinkState.url || '').trim();
+
+    if (!cookieId) {
+        showToast('请先选择账号 Cookie', 'warning');
+        return;
+    }
+    if (!sourceItemId && !sourceUrl) {
+        showToast('未找到可复刻的商品信息，请重新解析后再试', 'warning');
+        return;
+    }
+
+    goofishLinkState.cookieId = cookieId;
+    goofishReplicateCurrentSessionId = '';
+    stopGoofishReplicatePolling();
+    setGoofishReplicateSessionStatus('pending', '准备中：正在创建复刻会话...', '');
+
+    try {
+        const token = authToken || localStorage.getItem('auth_token');
+        const response = await fetch(`${apiBase}/goofish/replicate/start`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${token}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                cookie_id: cookieId,
+                source_item_id: sourceItemId,
+                source_url: sourceUrl
+            })
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.success === false) {
+            throw new Error(data.detail || data.message || `HTTP ${response.status}`);
+        }
+
+        const sessionId = String(data.session_id || '').trim();
+        if (!sessionId) {
+            throw new Error('复刻会话创建成功，但未返回会话ID');
+        }
+
+        goofishReplicateCurrentSessionId = sessionId;
+        setGoofishReplicateSessionStatus('running', '复刻会话已创建，正在执行自动填充...', '');
+        showToast('复刻任务已启动，正在执行自动填充', 'info');
+        startGoofishReplicatePolling(sessionId);
+        await loadGoofishReplicateLogs(20);
+    } catch (error) {
+        console.error('启动复刻会话失败:', error);
+        setGoofishReplicateSessionStatus('failed', error.message || '复刻会话启动失败', '');
+        showToast(error.message || '复刻会话启动失败', 'danger');
+    }
+}
+
+function setGoofishReplicateSessionStatus(status, message, targetUrl = '') {
+    const panel = document.getElementById('goofishReplicateSessionPanel');
+    const badge = document.getElementById('goofishReplicateSessionBadge');
+    const messageEl = document.getElementById('goofishReplicateSessionMessage');
+    const targetBtn = document.getElementById('goofishReplicateTargetBtn');
+    if (!panel || !badge || !messageEl || !targetBtn) return;
+
+    const statusKey = String(status || 'pending').trim() || 'pending';
+    const statusMap = {
+        pending: '准备中',
+        running: '执行中',
+        ready_manual_publish: '待手动发布',
+        failed: '失败'
+    };
+
+    panel.classList.remove('d-none');
+    badge.className = 'badge';
+    badge.textContent = statusMap[statusKey] || statusKey;
+    messageEl.textContent = String(message || '').trim() || '等待状态更新...';
+
+    if (statusKey === 'ready_manual_publish') {
+        badge.classList.add('text-bg-success');
+    } else if (statusKey === 'failed') {
+        badge.classList.add('text-bg-danger');
+    } else if (statusKey === 'running') {
+        badge.classList.add('text-bg-primary');
+    } else {
+        badge.classList.add('text-bg-secondary');
+    }
+
+    const safeTargetUrl = String(targetUrl || '').trim();
+    if (safeTargetUrl && /^https?:\/\//i.test(safeTargetUrl)) {
+        targetBtn.classList.remove('d-none');
+        targetBtn.href = safeTargetUrl;
+    } else {
+        targetBtn.classList.add('d-none');
+        targetBtn.removeAttribute('href');
+    }
+}
+
+function stopGoofishReplicatePolling() {
+    if (goofishReplicatePollingTimer) {
+        clearInterval(goofishReplicatePollingTimer);
+        goofishReplicatePollingTimer = null;
+    }
+}
+
+function startGoofishReplicatePolling(sessionId) {
+    const safeSessionId = String(sessionId || '').trim();
+    if (!safeSessionId) return;
+
+    goofishReplicateCurrentSessionId = safeSessionId;
+    stopGoofishReplicatePolling();
+
+    let isChecking = false;
+    const runCheck = async () => {
+        if (isChecking || goofishReplicateCurrentSessionId !== safeSessionId) {
+            return;
+        }
+        isChecking = true;
+        try {
+            const token = authToken || localStorage.getItem('auth_token');
+            const response = await fetch(`${apiBase}/goofish/replicate/check/${encodeURIComponent(safeSessionId)}`, {
+                headers: {
+                    'Authorization': `Bearer ${token}`
+                }
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok || data.success === false) {
+                throw new Error(data.detail || data.message || `HTTP ${response.status}`);
+            }
+
+            const status = String(data.status || 'pending').trim() || 'pending';
+            const message = String(data.message || '').trim();
+            const targetUrl = String(data.target_url || '').trim();
+            setGoofishReplicateSessionStatus(status, message, targetUrl);
+
+            if (GOOFISH_REPLICATE_TERMINAL_STATUS.has(status)) {
+                stopGoofishReplicatePolling();
+                await loadGoofishReplicateLogs(20);
+
+                if (status === 'ready_manual_publish') {
+                    showToast('自动填充已完成，请在发布页手动确认发布', 'success');
+                } else if (status === 'failed') {
+                    showToast(message || '复刻失败，请查看会话提示', 'danger');
+                }
+            }
+        } catch (error) {
+            console.error('查询复刻状态失败:', error);
+            stopGoofishReplicatePolling();
+            setGoofishReplicateSessionStatus('failed', error.message || '查询复刻状态失败', '');
+            showToast(error.message || '查询复刻状态失败', 'danger');
+        } finally {
+            isChecking = false;
+        }
+    };
+
+    runCheck();
+    goofishReplicatePollingTimer = setInterval(runCheck, 2500);
+}
+
+async function loadGoofishReplicateLogs(limit = 20) {
+    const container = document.getElementById('goofishReplicateLogsContainer');
+    if (!container) return;
+
+    try {
+        const safeLimit = Math.min(20, Math.max(1, Number(limit) || 20));
+        const token = authToken || localStorage.getItem('auth_token');
+        const response = await fetch(`${apiBase}/goofish/replicate/logs?limit=${encodeURIComponent(safeLimit)}`, {
+            headers: {
+                'Authorization': `Bearer ${token}`
+            }
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.success === false) {
+            throw new Error(data.detail || data.message || `HTTP ${response.status}`);
+        }
+
+        const logs = Array.isArray(data.logs) ? data.logs : [];
+        if (logs.length === 0) {
+            container.innerHTML = '<span class="text-muted small">暂无记录</span>';
+            return;
+        }
+
+        const rowsHtml = logs.map(log => {
+            const createdAt = formatGoofishReplicateTime(log.created_at);
+            const sourceUrl = String(log.source_url || '').trim();
+            const cookieId = String(log.cookie_id || '').trim();
+            const status = String(log.status || '').trim();
+            const message = String(log.message || '').trim();
+            const targetUrl = String(log.target_url || '').trim();
+
+            const sourceDisplay = sourceUrl
+                ? `<a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(sourceUrl.length > 36 ? `${sourceUrl.slice(0, 36)}...` : sourceUrl)}</a>`
+                : '<span class="text-muted">-</span>';
+            const targetDisplay = targetUrl
+                ? `<a href="${escapeHtml(targetUrl)}" target="_blank" rel="noopener noreferrer">打开</a>`
+                : '<span class="text-muted">-</span>';
+
+            return `
+                <tr>
+                    <td>${escapeHtml(createdAt)}</td>
+                    <td>${sourceDisplay}</td>
+                    <td>${escapeHtml(cookieId || '-')}</td>
+                    <td>${escapeHtml(status || '-')}</td>
+                    <td>${escapeHtml(message || '-')}</td>
+                    <td>${targetDisplay}</td>
+                </tr>
+            `;
+        }).join('');
+
+        container.innerHTML = `
+            <div class="table-responsive">
+                <table class="goofish-replicate-log-table">
+                    <thead>
+                        <tr>
+                            <th>时间</th>
+                            <th>来源</th>
+                            <th>账号</th>
+                            <th>状态</th>
+                            <th>信息</th>
+                            <th>目标</th>
+                        </tr>
+                    </thead>
+                    <tbody>${rowsHtml}</tbody>
+                </table>
+            </div>
+        `;
+    } catch (error) {
+        console.error('加载复刻记录失败:', error);
+        container.innerHTML = `<span class="text-danger small">${escapeHtml(error.message || '加载失败')}</span>`;
+    }
+}
+
+function formatGoofishReplicateTime(rawValue) {
+    if (!rawValue) return '-';
+    const date = new Date(rawValue);
+    if (Number.isNaN(date.getTime())) {
+        return String(rawValue);
+    }
+    const pad = value => String(value).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
 // ==================== 定时擦亮任务管理 ====================

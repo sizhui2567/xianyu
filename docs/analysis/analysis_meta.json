@@ -1,0 +1,692 @@
+{
+  "generated_at": "2026-04-04 02:49:29",
+  "files": [
+    {
+      "path": ".dockerignore",
+      "ext": "<none>",
+      "size": 4543,
+      "lines": 363,
+      "role": "其他文件",
+      "type": "text",
+      "summary": "# Git相关"
+    },
+    {
+      "path": ".gitattributes",
+      "ext": "<none>",
+      "size": 692,
+      "lines": 35,
+      "role": "其他文件",
+      "type": "text",
+      "summary": "# 确保脚本文件使用Unix换行符(LF)"
+    },
+    {
+      "path": ".github/workflows/auto-release.yml",
+      "ext": ".yml",
+      "size": 1753,
+      "lines": 69,
+      "role": "配置文件",
+      "type": "text",
+      "summary": "name: Auto Release"
+    },
+    {
+      "path": ".gitignore",
+      "ext": "<none>",
+      "size": 11821,
+      "lines": 831,
+      "role": "其他文件",
+      "type": "text",
+      "summary": "__pycache__"
+    },
+    {
+      "path": "Dockerfile",
+      "ext": "<none>",
+      "size": 3892,
+      "lines": 131,
+      "role": "容器化部署配置",
+      "type": "text",
+      "summary": "# 使用Python 3.11作为基础镜像"
+    },
+    {
+      "path": "Dockerfile-cn",
+      "ext": "<none>",
+      "size": 3553,
+      "lines": 122,
+      "role": "容器化部署配置",
+      "type": "text",
+      "summary": "# 使用Python 3.11作为基础镜像"
+    },
+    {
+      "path": "README.md",
+      "ext": ".md",
+      "size": 4426,
+      "lines": 133,
+      "role": "说明文档",
+      "type": "text",
+      "summary": "项目简介"
+    },
+    {
+      "path": "Start.py",
+      "ext": ".py",
+      "size": 25914,
+      "lines": 596,
+      "role": "核心后端模块",
+      "type": "text",
+      "summary": "项目启动入口："
+    },
+    {
+      "path": "XianyuAutoAsync.py",
+      "ext": ".py",
+      "size": 68,
+      "lines": 2,
+      "role": "核心后端模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "ai_reply_engine.py",
+      "ext": ".py",
+      "size": 66,
+      "lines": 2,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "api_captcha_remote.py",
+      "ext": ".py",
+      "size": 64,
+      "lines": 2,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "auto_updater.py",
+      "ext": ".py",
+      "size": 60,
+      "lines": 2,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "captcha_control.html",
+      "ext": ".html",
+      "size": 18136,
+      "lines": 572,
+      "role": "其他文件",
+      "type": "text",
+      "summary": "<!DOCTYPE html>"
+    },
+    {
+      "path": "config.py",
+      "ext": ".py",
+      "size": 53,
+      "lines": 2,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "cookie_manager.py",
+      "ext": ".py",
+      "size": 65,
+      "lines": 2,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "db_manager.py",
+      "ext": ".py",
+      "size": 57,
+      "lines": 2,
+      "role": "核心后端模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "docker-compose-cn.yml",
+      "ext": ".yml",
+      "size": 4254,
+      "lines": 118,
+      "role": "配置文件",
+      "type": "text",
+      "summary": "services:"
+    },
+    {
+      "path": "docker-compose.yml",
+      "ext": ".yml",
+      "size": 4241,
+      "lines": 118,
+      "role": "配置文件",
+      "type": "text",
+      "summary": "services:"
+    },
+    {
+      "path": "entrypoint.sh",
+      "ext": ".sh",
+      "size": 5796,
+      "lines": 170,
+      "role": "后端服务相关文件",
+      "type": "text",
+      "summary": "#!/bin/bash"
+    },
+    {
+      "path": "file_log_collector.py",
+      "ext": ".py",
+      "size": 66,
+      "lines": 2,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "generate_update_manifest.py",
+      "ext": ".py",
+      "size": 111,
+      "lines": 5,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "global_config.yml",
+      "ext": ".yml",
+      "size": 3023,
+      "lines": 80,
+      "role": "配置文件",
+      "type": "text",
+      "summary": "API_ENDPOINTS:"
+    },
+    {
+      "path": "nginx/nginx.conf",
+      "ext": ".conf",
+      "size": 3799,
+      "lines": 124,
+      "role": "Nginx 反向代理配置",
+      "type": "text",
+      "summary": "events {"
+    },
+    {
+      "path": "order_event_hub.py",
+      "ext": ".py",
+      "size": 66,
+      "lines": 2,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "order_status_handler.py",
+      "ext": ".py",
+      "size": 71,
+      "lines": 2,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "release_precheck.py",
+      "ext": ".py",
+      "size": 129,
+      "lines": 7,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "reply_server.py",
+      "ext": ".py",
+      "size": 58,
+      "lines": 2,
+      "role": "核心后端模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "requirements.txt",
+      "ext": ".txt",
+      "size": 3086,
+      "lines": 96,
+      "role": "后端服务相关文件",
+      "type": "text",
+      "summary": "# ================================"
+    },
+    {
+      "path": "secure_confirm_decrypted.py",
+      "ext": ".py",
+      "size": 8238,
+      "lines": 199,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "自动确认发货模块 - 解密版本"
+    },
+    {
+      "path": "secure_freeshipping_decrypted.py",
+      "ext": ".py",
+      "size": 5811,
+      "lines": 137,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "secure_item_polish_ultra.py",
+      "ext": ".py",
+      "size": 6287,
+      "lines": 43,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "商品擦亮模块 - 超级混淆版本"
+    },
+    {
+      "path": "static/css/about.css",
+      "ext": ".css",
+      "size": 1272,
+      "lines": 70,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "/* 关于页 - 支持作者卡片 */"
+    },
+    {
+      "path": "static/css/accounts.css",
+      "ext": ".css",
+      "size": 6171,
+      "lines": 319,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "/* ================================"
+    },
+    {
+      "path": "static/css/admin.css",
+      "ext": ".css",
+      "size": 4548,
+      "lines": 242,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "/* ================================"
+    },
+    {
+      "path": "static/css/app.css",
+      "ext": ".css",
+      "size": 347,
+      "lines": 14,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "@import url('variables.css');"
+    },
+    {
+      "path": "static/css/components.css",
+      "ext": ".css",
+      "size": 17248,
+      "lines": 882,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "/* ================================"
+    },
+    {
+      "path": "static/css/dashboard.css",
+      "ext": ".css",
+      "size": 32058,
+      "lines": 1366,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "/* 仪表盘样式 */"
+    },
+    {
+      "path": "static/css/goofish-link.css",
+      "ext": ".css",
+      "size": 2261,
+      "lines": 129,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": ".goofish-link-meta {"
+    },
+    {
+      "path": "static/css/items.css",
+      "ext": ".css",
+      "size": 1013,
+      "lines": 53,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "/* ================================"
+    },
+    {
+      "path": "static/css/keywords.css",
+      "ext": ".css",
+      "size": 19723,
+      "lines": 1006,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "/* 关键词管理现代化样式 */"
+    },
+    {
+      "path": "static/css/layout.css",
+      "ext": ".css",
+      "size": 5663,
+      "lines": 314,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "/* ================================"
+    },
+    {
+      "path": "static/css/logs.css",
+      "ext": ".css",
+      "size": 2532,
+      "lines": 164,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "/* ================================"
+    },
+    {
+      "path": "static/css/notifications.css",
+      "ext": ".css",
+      "size": 2007,
+      "lines": 84,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "/* ================================"
+    },
+    {
+      "path": "static/css/variables.css",
+      "ext": ".css",
+      "size": 14977,
+      "lines": 557,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "/* ================================"
+    },
+    {
+      "path": "static/favicon.png",
+      "ext": ".png",
+      "size": 7996,
+      "lines": 0,
+      "role": "静态资源/前端构建产物",
+      "type": "binary",
+      "summary": "二进制或资源文件"
+    },
+    {
+      "path": "static/index.html",
+      "ext": ".html",
+      "size": 256436,
+      "lines": 5039,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "﻿<!DOCTYPE html>"
+    },
+    {
+      "path": "static/index.recover.preview.html",
+      "ext": ".html",
+      "size": 225433,
+      "lines": 4759,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "<!DOCTYPE html>"
+    },
+    {
+      "path": "static/js/app.js",
+      "ext": ".js",
+      "size": 682575,
+      "lines": 18613,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "前端/插件脚本，提取到 520 个函数候选"
+    },
+    {
+      "path": "static/js/app.js.broken_snapshot",
+      "ext": ".broken_snapshot",
+      "size": 762217,
+      "lines": 18724,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "﻿"
+    },
+    {
+      "path": "static/js/login.js",
+      "ext": ".js",
+      "size": 16567,
+      "lines": 488,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "前端/插件脚本，提取到 23 个函数候选"
+    },
+    {
+      "path": "static/lib/bootstrap-icons/bootstrap-icons.css",
+      "ext": ".css",
+      "size": 98255,
+      "lines": 2079,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "/*!"
+    },
+    {
+      "path": "static/lib/bootstrap-icons/fonts/bootstrap-icons.woff",
+      "ext": ".woff",
+      "size": 176196,
+      "lines": 0,
+      "role": "静态资源/前端构建产物",
+      "type": "binary",
+      "summary": "二进制或资源文件"
+    },
+    {
+      "path": "static/lib/bootstrap-icons/fonts/bootstrap-icons.woff2",
+      "ext": ".woff2",
+      "size": 130764,
+      "lines": 0,
+      "role": "静态资源/前端构建产物",
+      "type": "binary",
+      "summary": "二进制或资源文件"
+    },
+    {
+      "path": "static/lib/bootstrap/bootstrap.bundle.min.js",
+      "ext": ".js",
+      "size": 80663,
+      "lines": 7,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "前端/插件脚本，提取到 56 个函数候选"
+    },
+    {
+      "path": "static/lib/bootstrap/bootstrap.min.css",
+      "ext": ".css",
+      "size": 232948,
+      "lines": 6,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "@charset \"UTF-8\";/*!"
+    },
+    {
+      "path": "static/login.html",
+      "ext": ".html",
+      "size": 10294,
+      "lines": 291,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "<!DOCTYPE html>"
+    },
+    {
+      "path": "static/register.html",
+      "ext": ".html",
+      "size": 21354,
+      "lines": 571,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "<!DOCTYPE html>"
+    },
+    {
+      "path": "static/update_log.txt",
+      "ext": ".txt",
+      "size": 11024,
+      "lines": 102,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "'🔧1.修复扫码登录人脸验证会话丢失：风控场景改为在服务端保持原始会话并生成验证二维码；',"
+    },
+    {
+      "path": "static/userscripts/goofish-dark-mode.user.js",
+      "ext": ".js",
+      "size": 12999,
+      "lines": 422,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "前端/插件脚本，提取到 4 个函数候选"
+    },
+    {
+      "path": "static/version.txt",
+      "ext": ".txt",
+      "size": 7,
+      "lines": 2,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "v1.7.5"
+    },
+    {
+      "path": "static/xianyu_js_version_2.js",
+      "ext": ".js",
+      "size": 20424,
+      "lines": 569,
+      "role": "静态资源/前端构建产物",
+      "type": "text",
+      "summary": "前端/插件脚本，提取到 14 个函数候选"
+    },
+    {
+      "path": "tools/generate_grouped_api_architecture.py",
+      "ext": ".py",
+      "size": 4434,
+      "lines": 162,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Generate grouped API architecture document."
+    },
+    {
+      "path": "tools/generate_project_analysis.py",
+      "ext": ".py",
+      "size": 22624,
+      "lines": 662,
+      "role": "后端业务/脚本模块",
+      "type": "text",
+      "summary": "Generate comprehensive project analysis docs:"
+    },
+    {
+      "path": "utils/captcha_remote_control.py",
+      "ext": ".py",
+      "size": 15091,
+      "lines": 369,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "刮刮乐远程控制模块"
+    },
+    {
+      "path": "utils/goofish_replicate_publisher.py",
+      "ext": ".py",
+      "size": 53125,
+      "lines": 1252,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "utils/image_uploader.py",
+      "ext": ".py",
+      "size": 10147,
+      "lines": 231,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "图片上传器 - 负责将图片上传到闲鱼CDN"
+    },
+    {
+      "path": "utils/image_utils.py",
+      "ext": ".py",
+      "size": 9654,
+      "lines": 257,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "utils/item_search.py",
+      "ext": ".py",
+      "size": 73362,
+      "lines": 1635,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "闲鱼商品搜索模块"
+    },
+    {
+      "path": "utils/order_detail_fetcher.py",
+      "ext": ".py",
+      "size": 109017,
+      "lines": 2444,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "闲鱼订单详情获取工具"
+    },
+    {
+      "path": "utils/publish_selectors.yaml",
+      "ext": ".yaml",
+      "size": 2078,
+      "lines": 102,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "publish_entry_texts:"
+    },
+    {
+      "path": "utils/qr_login.py",
+      "ext": ".py",
+      "size": 29823,
+      "lines": 744,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "闲鱼扫码登录工具"
+    },
+    {
+      "path": "utils/refresh_util.py",
+      "ext": ".py",
+      "size": 97100,
+      "lines": 2081,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "utils/slider_patch.py",
+      "ext": ".py",
+      "size": 123406,
+      "lines": 2434,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "滑块验证模块补丁"
+    },
+    {
+      "path": "utils/time_utils.py",
+      "ext": ".py",
+      "size": 2656,
+      "lines": 86,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    },
+    {
+      "path": "utils/xianyu_slider_stealth.py",
+      "ext": ".py",
+      "size": 326407,
+      "lines": 6089,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "闲鱼滑块验证 - 增强反检测版本"
+    },
+    {
+      "path": "utils/xianyu_utils.py",
+      "ext": ".py",
+      "size": 17565,
+      "lines": 379,
+      "role": "通用工具模块",
+      "type": "text",
+      "summary": "Python模块（无模块级docstring）"
+    }
+  ],
+  "api_count": 0,
+  "function_count": 387,
+  "class_count": 31
+}

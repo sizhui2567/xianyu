@@ -10,16 +10,20 @@ from typing import Any, Dict, List
 
 import blackboxprotobuf
 from loguru import logger
+from app.core.runtime_paths import resolve_project_path
 
 subprocess.Popen = partial(subprocess.Popen, encoding="utf-8")
 import execjs
 
 def get_js_path():
     """获取JavaScript文件的路径"""
+    js_path = resolve_project_path('static', 'xianyu_js_version_2.js', must_exist=True)
+    if js_path is not None:
+        return str(js_path)
+
     current_dir = os.path.dirname(os.path.abspath(__file__))
     root_dir = os.path.dirname(current_dir)
-    js_path = os.path.join(root_dir, 'static', 'xianyu_js_version_2.js')
-    return js_path
+    return os.path.join(root_dir, 'static', 'xianyu_js_version_2.js')
 
 try:
     # 检查JavaScript运行时是否可用
