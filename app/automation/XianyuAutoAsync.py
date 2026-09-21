@@ -7223,9 +7223,11 @@ class XianyuLive:
             else:
                 # 解析数据库中的商品信息
                 item_info = {
+                    'item_id': item_id,
                     'title': item_info_raw.get('item_title', '未知商品'),
                     'price': self._parse_price(item_info_raw.get('item_price', '0')),
-                    'desc': item_info_raw.get('item_detail', '暂无商品描述')
+                    'desc': item_info_raw.get('item_detail', '暂无商品描述'),
+                    'category': item_info_raw.get('item_category', '')
                 }
 
             # 生成AI回复

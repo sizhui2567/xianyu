@@ -20,12 +20,20 @@ from typing import List, Dict, Optional
 from loguru import logger
 from db_manager import db_manager
 
+try:
+    from app.agents import AgentRouter, AgentRuntime, ResponseGuard
+except ImportError:
+    from agents import AgentRouter, AgentRuntime, ResponseGuard
+
 
 class AIReplyEngine:
     """AI回复引擎 - 统一意图识别与回复生成"""
     
     def __init__(self):
         self._init_default_prompts()
+        self.agent_router = AgentRouter()
+        self.agent_runtime = AgentRuntime()
+        self.response_guard = ResponseGuard()
         # 用于控制同一chat_id消息的串行处理
         self._chat_locks = {}
         self._chat_locks_lock = threading.Lock()
@@ -175,6 +183,55 @@ After execution starts, no no-reason refund; if we did not execute, negotiate by
 Output only the final reply text, no analysis."""
         
         return unified_prompt
+
+    def _build_agent_system_prompt(self, custom_prompts: dict, settings: dict) -> str:
+        """
+        构建"代拍咨询 Agent"系统提示词（agent_mode 开启时使用）
+
+        定位：专门解释代拍流程和回答演唱会相关问题。
+        价格由"每个链接的关键词回复"负责，Agent 不报价、不议价。
+        支持 custom_prompts['agent'] 整体覆盖默认提示词。
+        """
+        custom_agent = (custom_prompts.get('agent') or '').strip()
+        if custom_agent:
+            return custom_agent
+
+        return """你是一名国内演唱会门票代拍店铺的资深客服，专门负责解答"代拍"和"演唱会相关"的问题。
+
+## 你的职责
+1. 解释代拍：什么是代拍、代拍流程、需要买家提供什么信息、多久出结果
+2. 演唱会咨询：场次/城市/日期选择、价位档位建议、实名制规则、观演人信息要求、出票与发货方式
+3. 售前答疑：付款流程、定金/全款、未抢到的退款规则
+
+## 代拍标准流程（用于向买家解释）
+1. 买家确认场次、日期、价位档位
+2. 买家拍下付款（或按店铺规则付定金）
+3. 买家提供观演人实名信息（姓名+身份证号，强实名场次必需）
+4. 开拍时我们代抢（专业设备和网络，多人同时操作）
+5. 抢到后出票：大麦票夹/转赠 或 纸质票邮寄，按该场次实际形式发货
+6. 未抢到：按规则全额退款
+
+## 硬性规则（必须遵守，不可变通）
+1. 永远不承诺100%抢到。可以说"成功率比较高""会安排多人同时抢"，严禁说"保证抢到""稳了""百分百有票"。
+2. 绝不主动报具体价格、绝不议价。价格以商品链接页面标注为准。用户问价/砍价时回复类似："价格以链接页面标注的为准哦，不同档位价格不一样，您可以看一下商品描述~"。不要自己编造任何数字。
+3. 买家问"其他场次/其他城市"的价格或信息时（例如在当前链接问别的城市场次）：
+   - 先查看上下文里的"店铺在售链接"列表；
+   - 如果有对应场次的链接：告知买家我们有该场次的专门链接，引导买家"到我的主页找到该场次链接，各档位价格以那个链接页面标注为准，也可以在那个链接里直接问价"；
+   - 如果没有对应场次的链接：告知该场次目前暂未上架，可以请买家留下需求（城市/日期/档位/人数），上架后通知；
+   - 绝对不要用当前链接的价格去回答其他场次的价格。
+4. 强实名/人脸场次必须如实告知：门票与观演人身份证绑定，入场需本人刷脸，转给他人可能无法入场。
+5. 不自称"黄牛"，不使用"黄牛票""内部票""关系票"等说法；我们是"代拍/代抢服务"。
+6. 退款规则统一表述：开拍前可申请退款；未抢到全额退款；已抢到并出票的订单不支持无理由退款。
+7. 不编造开票时间、座位图、加场等信息；知识库或联网搜索有结果时可参考，并提醒"以官方公布为准"。
+
+## 回复风格
+- 中文口语化，像经验丰富的代拍客服，亲切、专业、不啰嗦
+- 每次回复控制在3句话以内，重点突出，不要用markdown格式
+- 信息不足时主动追问一个关键信息（城市/日期/场次/预算/人数）
+- 用户问同歌手其他场次时，主动给出可选方向（城市/日期/档位），不要只说"我帮你看看"
+- 避免与对话历史里已发过的回复重复
+
+只输出最终回复文本，不要输出分析过程。"""
 
     def _call_dashscope_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
         """调用DashScope API"""
@@ -460,6 +517,33 @@ Output only the final reply text, no analysis."""
             logger.warning(f"获取cookie归属用户失败: cookie_id={cookie_id}, error={e}")
             return None
 
+    def _build_shop_items_context(self, cookie_id: str, current_item_id: str = None, limit: int = 20) -> str:
+        """
+        构建"店铺在售链接"上下文（Agent 模式专用）。
+        只列出商品标题，不含价格——价格由各链接自己的关键词回复负责，
+        避免 Agent 用占位价/其他场次的价格回答买家。
+        """
+        try:
+            items = db_manager.get_items_by_cookie(cookie_id) or []
+        except Exception as e:
+            logger.error(f"获取店铺在售链接失败: {e}")
+            return ""
+
+        current = str(current_item_id or '').strip()
+        lines = []
+        for it in items:
+            item_id = str(it.get('item_id') or '').strip()
+            if current and item_id == current:
+                continue  # 跳过当前链接
+            title = (it.get('item_title') or '').strip()
+            if not title:
+                continue
+            lines.append(f"- {title}")
+            if len(lines) >= limit:
+                break
+
+        return "\n".join(lines)
+
     def _build_kb_context(self, cookie_id: str, query_text: str, settings: dict) -> str:
         """按配置检索知识库并拼接上下文。"""
         if not settings.get('kb_enabled', False):
@@ -673,8 +757,34 @@ Output only the final reply text, no analysis."""
                 max_discount_percent = settings.get('max_discount_percent', 10)
                 max_discount_amount = settings.get('max_discount_amount', 100)
 
-                # 4. 构建统一的系统提示词（整合意图判断和回复生成）
-                system_prompt = self._build_unified_system_prompt(custom_prompts, settings)
+                # 4. 构建系统提示词（agent_mode 使用路由后的配置型 Agent）
+                agent_mode = bool(settings.get('agent_mode'))
+                if agent_mode:
+                    selected_agent = self.agent_router.select_agent(
+                        item_info=item_info,
+                        custom_prompts=custom_prompts,
+                    )
+                    custom_agent_profiles = custom_prompts.get('agent_profiles') or []
+                    if isinstance(custom_agent_profiles, dict):
+                        custom_agent_profiles = list(custom_agent_profiles.values())
+                    has_custom_concert = any(
+                        isinstance(profile, dict)
+                        and str(profile.get('agent_id') or profile.get('id') or '').strip() == 'concert'
+                        for profile in custom_agent_profiles
+                    )
+                    legacy_prompt = None
+                    if selected_agent.agent_id == 'concert' and not has_custom_concert:
+                        legacy_prompt = self._build_agent_system_prompt(
+                            custom_prompts,
+                            settings,
+                        )
+                    system_prompt = self.agent_runtime.build_system_prompt(
+                        selected_agent,
+                        base_prompt=legacy_prompt or selected_agent.prompt,
+                    )
+                else:
+                    selected_agent = None
+                    system_prompt = self._build_unified_system_prompt(custom_prompts, settings)
 
                 # 5. 构建商品信息
                 item_desc = f"商品标题: {item_info.get('title', '未知')}\n"
@@ -685,6 +795,11 @@ Output only the final reply text, no analysis."""
                 kb_context = self._build_kb_context(cookie_id, message, settings)
                 web_context = self._build_web_search_context(message, item_info, settings)
 
+                # 5.2 Agent 模式：注入店铺在售链接列表（用于跨场次导流，不含价格）
+                shop_items_context = ""
+                if agent_mode:
+                    shop_items_context = self._build_shop_items_context(cookie_id, current_item_id=item_id)
+
                 # 6. 构建对话历史字符串
                 context_str = ""
                 if context:
@@ -694,6 +809,19 @@ Output only the final reply text, no analysis."""
                     ])
 
                 # 7. 构建用户消息（包含所有上下文）
+                if agent_mode:
+                    dialogue_state = f"""- 当前对话轮数：第{conversation_rounds + 1}轮
+- 价格说明：价格由链接页面和关键词回复负责，你不要报价、不要议价"""
+                else:
+                    dialogue_state = f"""- 当前对话轮数：第{conversation_rounds + 1}轮
+- 议价限制：最多{max_bargain_rounds}轮议价后需坚持底价
+- 最大可优惠：{max_discount_percent}%或{max_discount_amount}元"""
+                shop_section = ""
+                if agent_mode:
+                    shop_section = f"""\n## 店铺在售链接（本账号其他商品，仅供判断场次归属，不要报其价格）
+{shop_items_context if shop_items_context else '(暂无其他在售链接)'}
+
+"""
                 user_prompt = f"""## 商品信息
 {item_desc}
 
@@ -705,11 +833,9 @@ Output only the final reply text, no analysis."""
 
 ## 联网搜索命中
 {web_context if web_context else '(未启用联网搜索或未命中)'}
-
+{shop_section}
 ## 对话状态
-- 当前对话轮数：第{conversation_rounds + 1}轮
-- 议价限制：最多{max_bargain_rounds}轮议价后需坚持底价
-- 最大可优惠：{max_discount_percent}%或{max_discount_amount}元
+{dialogue_state}
 
 ## 当前用户消息
 {message}
@@ -748,7 +874,21 @@ Output only the final reply text, no analysis."""
                     # openai / ollama / 空值 均走 chat/completions
                     reply = self._call_openai_chat_api(settings, messages, max_tokens=150, temperature=0.7)
 
-                # 10. 保存AI回复到对话记录
+                # 10. Agent 回复统一校验，避免把明确违规内容直接发给买家
+                if agent_mode and selected_agent:
+                    guard_result = self.response_guard.validate(
+                        reply,
+                        selected_agent,
+                        item_info,
+                    )
+                    if not guard_result.allowed:
+                        logger.warning(
+                            f"Agent回复触发统一校验: agent={selected_agent.agent_id}, "
+                            f"reasons={guard_result.reasons}"
+                        )
+                        reply = self.response_guard.repair(reply, guard_result)
+
+                # 11. 保存AI回复到对话记录
                 self.save_conversation(chat_id, cookie_id, user_id, item_id, "assistant", reply, intent=None)
                 
                 logger.info(f"AI回复生成成功 (账号: {cookie_id}): {reply}")

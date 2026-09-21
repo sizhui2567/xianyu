@@ -1,4 +1,4 @@
-﻿
+
 // ================================
 // 全局变量和配置
 // ================================
@@ -4632,14 +4632,23 @@ async function configAIReply(accountId) {
     if (webSearchTopKEl) webSearchTopKEl.value = settings.web_search_top_k || 3;
     const webSearchTimeoutEl = document.getElementById('webSearchTimeoutSec');
     if (webSearchTimeoutEl) webSearchTimeoutEl.value = settings.web_search_timeout_sec || 6;
-    // 解析自定义提示词 JSON，填入三个独立文本框
+    const agentModeEl = document.getElementById('agentModeEnabled');
+    if (agentModeEl) agentModeEl.checked = Boolean(settings.agent_mode);
+    // 解析自定义提示词 JSON，填入场景和 Agent 配置
     let prompts = {};
     if (settings.custom_prompts) {
         try { prompts = JSON.parse(settings.custom_prompts); } catch (e) { prompts = {}; }
     }
+    window._aiCustomPrompts = prompts;
     document.getElementById('promptPrice').value = prompts.price || '';
     document.getElementById('promptTech').value = prompts.tech || '';
     document.getElementById('promptDefault').value = prompts.default || '';
+    document.getElementById('agentProfiles').value = prompts.agent_profiles
+        ? JSON.stringify(prompts.agent_profiles, null, 2)
+        : '';
+    document.getElementById('agentBindings').value = prompts.item_bindings
+        ? JSON.stringify(prompts.item_bindings, null, 2)
+        : '';
 
     // 切换设置显示状态
     toggleAIReplySettings();
@@ -4742,14 +4751,49 @@ async function saveAIReplyConfig() {
         }
         modelName = customModelName;
     }
-    // 从三个文本框组装自定义提示词 JSON
-    const promptsObj = {};
+    // 从场景提示词和 Agent 配置组装自定义提示词 JSON
+    const promptsObj = { ...(window._aiCustomPrompts || {}) };
     const priceVal = document.getElementById('promptPrice').value.trim();
     const techVal = document.getElementById('promptTech').value.trim();
     const defaultVal = document.getElementById('promptDefault').value.trim();
     if (priceVal) promptsObj.price = priceVal;
+    else delete promptsObj.price;
     if (techVal) promptsObj.tech = techVal;
+    else delete promptsObj.tech;
     if (defaultVal) promptsObj.default = defaultVal;
+    else delete promptsObj.default;
+    const agentProfilesText = document.getElementById('agentProfiles').value.trim();
+    if (agentProfilesText) {
+        try {
+            const agentProfiles = JSON.parse(agentProfilesText);
+            if (!Array.isArray(agentProfiles)) {
+                showToast('自定义商品 Agent 必须是 JSON 数组', 'warning');
+                return;
+            }
+            promptsObj.agent_profiles = agentProfiles;
+        } catch (error) {
+            showToast('自定义商品 Agent JSON 格式不正确', 'warning');
+            return;
+        }
+    } else {
+        delete promptsObj.agent_profiles;
+    }
+    const agentBindingsText = document.getElementById('agentBindings').value.trim();
+    if (agentBindingsText) {
+        try {
+            const itemBindings = JSON.parse(agentBindingsText);
+            if (!itemBindings || Array.isArray(itemBindings) || typeof itemBindings !== 'object') {
+                showToast('商品手动绑定必须是 JSON 对象', 'warning');
+                return;
+            }
+            promptsObj.item_bindings = itemBindings;
+        } catch (error) {
+            showToast('商品手动绑定 JSON 格式不正确', 'warning');
+            return;
+        }
+    } else {
+        delete promptsObj.item_bindings;
+    }
     const customPromptsJson = Object.keys(promptsObj).length > 0 ? JSON.stringify(promptsObj) : '';
 
     // 构建设置对象
@@ -4768,7 +4812,8 @@ async function saveAIReplyConfig() {
         web_search_enabled: Boolean(document.getElementById('webSearchEnabled')?.checked),
         web_search_top_k: Math.max(1, Math.min(8, parseInt(document.getElementById('webSearchTopK')?.value || '3', 10) || 3)),
         web_search_timeout_sec: Math.max(3, Math.min(20, parseInt(document.getElementById('webSearchTimeoutSec')?.value || '6', 10) || 6)),
-        custom_prompts: customPromptsJson
+        custom_prompts: customPromptsJson,
+        agent_mode: Boolean(document.getElementById('agentModeEnabled')?.checked)
     };
 
     // 保存设置

@@ -7452,6 +7452,7 @@ class AIReplySettings(BaseModel):
     web_search_top_k: int = Field(default=3, ge=1, le=8)
     web_search_timeout_sec: int = Field(default=6, ge=3, le=20)
     custom_prompts: str = ""
+    agent_mode: bool = False
 
 
 class AIConfigPreset(BaseModel):
@@ -8160,6 +8161,9 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
         # 构造测试数据
         test_message = test_data.get('message', '你好')
         test_item_info = {
+            'item_id': test_data.get('item_id', 'test_item'),
+            'category': test_data.get('item_category', ''),
+            'agent_id': test_data.get('agent_id', ''),
             'title': test_data.get('item_title', '测试商品'),
             'price': test_data.get('item_price', 100),
             'desc': test_data.get('item_desc', '这是一个测试商品')

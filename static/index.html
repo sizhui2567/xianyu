@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
@@ -4549,6 +4549,14 @@
 	                      </div>
 	                      <small class="form-text text-muted d-block mt-2">仅在本地商品/知识库信息不足时补充网页摘要；失败会自动降级，不影响常规回复。</small>
 	                    </div>
+
+	                    <div class="border rounded p-2 mt-3">
+	                      <div class="form-check form-switch mb-0">
+	                        <input class="form-check-input" type="checkbox" id="agentModeEnabled">
+	                        <label class="form-check-label" for="agentModeEnabled"><strong>启用代拍咨询 Agent 模式</strong></label>
+	                      </div>
+	                      <small class="form-text text-muted d-block mt-2">开启后 AI 专注解释代拍流程与演唱会相关问题；不报价、不议价（价格仍由链接关键词回复负责），并内置不承诺100%抢到、实名风险提示、退款规则等硬约束。</small>
+	                    </div>
 	                  </div>
 	                </div>
 	              </div>
@@ -4638,6 +4646,34 @@
                     <small class="form-text text-muted d-block mb-2">物流、售后、商品介绍等其他咨询的回复策略</small>
                     <textarea class="form-control ai-prompt-textarea" id="promptDefault" rows="3"
                               placeholder="【一般咨询（演唱会代拍）】&#10;优先给出可执行建议，避免机械回复。&#10;当用户咨询同明星其他场次时，主动补充城市/日期/场次方向并引导补充信息。&#10;如遇争议或无法当场确认的问题，先安抚并说明将转人工跟进。"></textarea>
+                  </div>
+
+                  <div class="ai-prompt-card ai-prompt-card-wide">
+                    <div class="ai-prompt-head">
+                      <span class="ai-prompt-dot ai-prompt-dot-default"></span>
+                      <label class="form-label fw-bold mb-0">自定义商品 Agent</label>
+                    </div>
+                    <small class="form-text text-muted d-block mb-2">
+                      可覆盖内置 Agent；填写 JSON 数组，每个 Agent 包含 agent_id、name、category、keywords、prompt、fields、forbidden。
+                    </small>
+                    <textarea class="form-control ai-prompt-textarea font-monospace" id="agentProfiles" rows="8"
+                              placeholder='[
+  {
+    "agent_id": "electronics",
+    "name": "我的数码客服",
+    "category": "electronics",
+    "keywords": ["手机", "相机", "耳机"],
+    "prompt": "只根据已知参数回答，不确定时先向买家确认。",
+    "fields": ["品牌", "型号", "成色", "维修记录"],
+    "forbidden": ["不能猜测参数"]
+  }
+]'></textarea>
+                    <label class="form-label fw-bold mt-3 mb-1" for="agentBindings">商品手动绑定</label>
+                    <small class="form-text text-muted d-block mb-2">
+                      用商品 ID 绑定 Agent，例如 {"item-123":"electronics"}；绑定优先级高于分类和标题关键词。
+                    </small>
+                    <textarea class="form-control ai-prompt-textarea font-monospace" id="agentBindings" rows="3"
+                              placeholder='{"item-123":"electronics","item-456":"service"}'></textarea>
                   </div>
                 </div>
               </div>
